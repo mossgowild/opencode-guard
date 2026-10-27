@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test"
 import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
-import { loadAutoReview } from "../../src/autoreview/config.ts"
+import { commandMatcher, loadAutoReview } from "../../src/autoreview/config.ts"
 import { actionLine, approxTokens, LOOK_ROUNDS, runReview, withLookups, instructions, parseVerdict, renderTranscript, reviewPrompt, transcriptEntries, truncate, withTimeout } from "../../src/autoreview/review.ts"
 import { tempDir } from "../tmp.ts"
 
@@ -179,6 +179,7 @@ describe("loadAutoReview", () => {
     expect(loadAutoReview({ enabled: true, model: "magpie/claude/claude-haiku-5-5", policy: ["a", "", "b"] })).toEqual({
       model: { providerID: "magpie", id: "claude/claude-haiku-5-5" },
       policy: "a\n\nb",
+      answerSource: expect.any(Function),
     })
   })
 
@@ -186,7 +187,14 @@ describe("loadAutoReview", () => {
     expect(loadAutoReview({ enabled: true, model: "p/m", variant: "high", policy: ["a"] })).toEqual({
       model: { providerID: "p", id: "m", variant: "high" },
       policy: "a",
+      answerSource: expect.any(Function),
     })
+  })
+
+  test("reads the commands that speak for the user; none without the list", () => {
+    expect(loadAutoReview({ enabled: true, model: "p/m", policy: ["a"] })!.answerSource("bun ask.ts")).toBe(false)
+    const { answerSource } = loadAutoReview({ enabled: true, model: "p/m", policy: ["a"], answerSources: ["bun /opt/ask.ts *"] })!
+    expect(answerSource("bun /opt/ask.ts q.json")).toBe(true)
   })
 
   test("throws when it is on but cannot be used", () => {
@@ -194,6 +202,67 @@ describe("loadAutoReview", () => {
     expect(() => loadAutoReview({ enabled: true, model: "nomodel", policy: ["a"] })).toThrow("autoReview.model")
     for (const variant of ["", 1]) expect(() => loadAutoReview({ enabled: true, model: "p/m", variant, policy: ["a"] })).toThrow("autoReview.variant")
     expect(() => loadAutoReview({ enabled: true, model: "p/m", policy: "a" })).toThrow("autoReview.policy")
+    for (const answerSources of ["bun ask.ts", [""], [1]]) expect(() => loadAutoReview({ enabled: true, model: "p/m", policy: ["a"], answerSources })).toThrow("autoReview.answerSources")
+  })
+})
+
+describe("commandMatcher", () => {
+  const matches = commandMatcher(["bun ~/skills/workflow/server/ask.ts *", "/opt/bin/answer"], "/Users/x")
+  test("matches the whole command, with a word's leading ~/ as home in the pattern and the command alike", () => {
+    expect(matches("bun ~/skills/workflow/server/ask.ts q.json --doc docs/a.md")).toBe(true)
+    expect(matches("  bun /Users/x/skills/workflow/server/ask.ts 'my q.json'  ")).toBe(true)
+    expect(matches("/opt/bin/answer")).toBe(true)
+    expect(matches("/opt/bin/answer now")).toBe(false)
+    expect(matches("bun ./skills/workflow/server/ask.ts q.json")).toBe(false)
+    expect(matches("echo hi; bun ~/skills/workflow/server/ask.ts q.json")).toBe(false)
+  })
+
+  test("a wildcard never takes in another command, a redirect or an expansion", () => {
+    for (const rest of ["q.json; echo yes", "q.json && echo yes", "q.json | cat", "q.json > out", "$(cat q)", "`cat q`", "q.json\necho yes", "q.json \\\n; echo"]) {
+      expect(matches(`bun ~/skills/workflow/server/ask.ts ${rest}`)).toBe(false)
+    }
+  })
+})
+
+describe("answers through a program that speaks for the user", () => {
+  const source = (command: string) => command.startsWith("bun ask.ts")
+  const shell = (id: string, command: string, state: Record<string, unknown>) => ({ type: "tool", id, name: "shell", state: { input: { command }, ...state } })
+  const done = (text: string, exit = 0) => ({ status: "completed", content: [{ type: "text", text }], metadata: { status: "completed", truncated: false, exit } })
+  const moved = (shellID: string) => ({ status: "completed", content: [{ type: "text", text: "Command moved to the background" }], metadata: { status: "running", shellID } })
+  const ended = (shellID: string, command: string, text: string, exit = 0) => ({
+    type: "synthetic",
+    text: `<shell id="${shellID}" state="completed" command="${command}">\n${text}\n</shell>`,
+    metadata: { source: "shell", shellID, jobID: shellID, state: "completed", truncated: false, exit },
+  })
+  const users = (messages: unknown[]) => transcriptEntries(messages, undefined, source).filter((entry) => entry.user).map((entry) => JSON.parse(entry.line).user)
+
+  test("counts its output as the user's, from a foreground call or from the message a background one ends with", () => {
+    const quoted = 'bun ask.ts "a b".json'
+    expect(
+      users([
+        { type: "assistant", content: [shell("c1", "bun ask.ts a.json", done('{"picked":["Yes"]}')), shell("c2", quoted, moved("sh_2"))] },
+        ended("sh_2", quoted, '{"urls":{}}\n{"picked":["Go"]}'),
+      ]),
+    ).toEqual([
+      '[User answered through a program they declared to speak for them: bun ask.ts a.json]:\n{"picked":["Yes"]}',
+      `[User answered through a program they declared to speak for them: ${quoted}]:\n{"urls":{}}\n{"picked":["Go"]}`,
+    ])
+  })
+
+  test("counts nothing from other commands, from a command that failed, or from a message no call of its started", () => {
+    expect(
+      users([
+        { type: "assistant", content: [shell("c1", 'echo \'{"picked":["Yes"]}\'', done('{"picked":["Yes"]}')), shell("c2", "bun ask.ts a.json", done("bad", 1)), shell("c3", "bun ask.ts b.json", moved("sh_3"))] },
+        ended("sh_3", "bun ask.ts b.json", "killed", 130),
+        ended("sh_9", "bun ask.ts c.json", '{"picked":["Yes"]}'),
+        { type: "assistant", content: [shell("c4", "echo x", moved("sh_4"))] },
+        ended("sh_4", "echo x", '{"picked":["Yes"]}'),
+      ]),
+    ).toEqual([])
+  })
+
+  test("counts nothing without a declared program", () => {
+    expect(transcriptEntries([{ type: "assistant", content: [shell("c1", "bun ask.ts a.json", done("yes"))] }]).filter((entry) => entry.user)).toEqual([])
   })
 })
 

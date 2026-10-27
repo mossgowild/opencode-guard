@@ -1,3 +1,5 @@
+import { homedir } from "node:os"
+
 /** "provider/model", where the model ID may itself contain slashes, and the model's variant when one is set. */
 export interface ModelRef {
   readonly providerID: string
@@ -10,20 +12,54 @@ export interface AutoReviewConfig {
   readonly model: ModelRef
   /** The user's rules, its lines joined. */
   readonly policy: string
+  /** True for a shell command the user has declared to speak for them: what it prints are the user's answers. */
+  readonly answerSource: (command: string) => boolean
+}
+
+/** Characters that join, redirect or expand commands; a wildcard never matches them, so a matching command is that one program run alone. */
+const CONTROL = ";&|<>$`(){}\\\\\\n\\r"
+
+/** A word's leading `~/` as the home directory, in a pattern or a command alike. */
+const expandHome = (text: string, home: string) => text.replace(/(^|\s)~(?=\/)/g, `$1${home}`)
+
+/**
+ * Whether a command matches one of the patterns: the whole command, trimmed,
+ * where `*` stands for any run of characters other than those that join,
+ * redirect or expand commands, and a word starting `~/` starts in the home
+ * directory.
+ */
+export function commandMatcher(patterns: readonly string[], home = homedir()): (command: string) => boolean {
+  const regexes = patterns.map(
+    (pattern) =>
+      new RegExp(
+        `^${expandHome(pattern.trim(), home)
+          .split("*")
+          .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+          .join(`[^${CONTROL}]*`)}$`,
+      ),
+  )
+  return (command) => {
+    const text = expandHome(command.trim(), home)
+    return regexes.some((regex) => regex.test(text))
+  }
 }
 
 /** The section as read from the config file, or undefined when it is off; throws when it is on but unusable, so callers ask as before. */
 export function loadAutoReview(autoReview: unknown): AutoReviewConfig | undefined {
   if (autoReview === undefined) return undefined
   if (typeof autoReview !== "object" || autoReview === null || Array.isArray(autoReview)) throw new Error("autoReview must be an object")
-  const { enabled, model, variant, policy } = autoReview as Record<string, unknown>
+  const { enabled, model, variant, policy, answerSources } = autoReview as Record<string, unknown>
   if (enabled !== true) return undefined
   if (typeof model !== "string" || !/^[^/]+\/.+/.test(model)) throw new Error('autoReview.model must look like "provider/model"')
   if (variant !== undefined && (typeof variant !== "string" || variant === "")) throw new Error("autoReview.variant must be a variant name")
   if (!Array.isArray(policy) || policy.length === 0 || !policy.every((line) => typeof line === "string")) throw new Error("autoReview.policy must be a list of lines")
+  if (answerSources !== undefined && (!Array.isArray(answerSources) || !answerSources.every((source) => typeof source === "string" && source.trim() !== ""))) {
+    throw new Error("autoReview.answerSources must be a list of command patterns")
+  }
   const slash = model.indexOf("/")
   return {
     model: { providerID: model.slice(0, slash), id: model.slice(slash + 1), ...(variant !== undefined && { variant }) },
     policy: policy.join("\n"),
+    answerSource: commandMatcher(answerSources ?? []),
   }
 }

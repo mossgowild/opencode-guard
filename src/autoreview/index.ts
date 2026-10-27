@@ -80,7 +80,7 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
         policy: config.policy,
         cwd: workspace,
         instructions: instructions(workspace),
-        transcript: renderTranscript(transcriptEntries(messages, event.source?.id)),
+        transcript: renderTranscript(transcriptEntries(messages, event.source?.id, config.answerSource)),
         action: actionLine({ action: event.action, resources: event.resources, ...(event.metadata && { metadata: event.metadata }) }),
       })
       // The reviewer reads nothing when the unreadable paths are unknown.
