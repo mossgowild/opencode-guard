@@ -1,10 +1,11 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import * as i18n from "../src/autoreview/i18n.ts"
 import * as config from "../src/config.ts"
-import plugin from "../src/index.ts"
+import { setup } from "../src/index.ts"
 import { harness } from "./harness.ts"
 
 const AUTO = { enabled: true, model: "p/m", policy: ["Allow read-only actions."] }
+const plugin = { setup }
 
 let autoReview: unknown
 const restore: { mockRestore: () => void }[] = []

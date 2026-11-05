@@ -73,6 +73,7 @@ export function harness(options: { reply?: () => Promise<string>; answer?: Answe
   const ctx = {
     location: { directory: workspace, project: { directory: workspace } },
     app: { name: "opencode", version: "2.1.2", channel: "latest" },
+    event: { subscribe: async function* () {} },
     shell: { hook: hook("shell") },
     permission: { hook: hook("permission"), assert: (input: Request) => request(input) },
     session: {

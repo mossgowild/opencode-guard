@@ -10,24 +10,37 @@ import { isAbsolute, join, resolve, sep } from "node:path"
  * model's provider.
  */
 
-export type Lookup = { readonly kind: "read"; readonly path: string; readonly offset?: number; readonly limit?: number } | { readonly kind: "list"; readonly path: string }
+export type Lookup = { readonly kind: "read"; readonly path: string; readonly offset?: number; readonly limit?: number } | { readonly kind: "list"; readonly path: string } | { readonly kind: "process"; readonly pid: number }
 
 /** The lookups an answer asks for, in order: `<read path="…" offset="…" limit="…"/>` and `<list path="…"/>`. */
-export function parseLookups(text: string): Lookup[] {
+export function parseLookups(text: string, strict = false): Lookup[] {
   const lookups: Lookup[] = []
   const attributes = (text: string): Record<string, string> => Object.fromEntries([...text.matchAll(/(\w+)\s*=\s*"([^"]*)"/g)].map((attr) => [attr[1]!.toLowerCase(), attr[2]!]))
   // A model that has seen a round of results may ask in their shape instead:
   // an empty `<result read="PATH"/>` or `<result list="PATH"/>` is a request
   // too, as nothing came back in it.
-  const requests: { kind: string; attrs: Record<string, string>; at: number }[] = [
-    ...[...text.matchAll(/<(read|list)\b([^>]*?)\/?>/gi)].map((match) => ({ kind: match[1]!, attrs: attributes(match[2]!), at: match.index })),
+  const requests: { kind: string; attrs: Record<string, string>; at: number; length: number }[] = [
+    ...[...text.matchAll(/<(read|list|process)\b([^>]*?)\/?>/gi)].map((match) => ({ kind: match[1]!, attrs: attributes(match[2]!), at: match.index, length: match[0].length })),
     ...[...text.matchAll(/<result\b([^>]*?)(?:\/>|>\s*<\/result>)/gi)].flatMap((match) => {
       const attrs = attributes(match[1]!)
       const kind = attrs.read !== undefined ? "read" : attrs.list !== undefined ? "list" : undefined
-      return kind ? [{ kind, attrs: { ...attrs, path: attrs[kind]! }, at: match.index }] : []
+      return kind ? [{ kind, attrs: { ...attrs, path: attrs[kind]! }, at: match.index, length: match[0].length }] : []
     }),
   ].sort((a, b) => a.at - b.at)
+  if (strict) {
+    let end = 0
+    for (const request of requests) {
+      if (!/^(?:\s|<\/result>)*$/.test(text.slice(end, request.at))) return []
+      end = request.at + request.length
+    }
+    if (!/^(?:\s|<\/result>)*$/.test(text.slice(end))) return []
+  }
   for (const { kind, attrs } of requests) {
+    if (kind.toLowerCase() === "process") {
+      if (attrs.pid && /^\d+$/.test(attrs.pid) && Number.isSafeInteger(Number(attrs.pid)) && Number(attrs.pid) > 0) lookups.push({ kind: "process", pid: Number(attrs.pid) })
+      else if (strict) return []
+      continue
+    }
     const path = attrs.path?.trim()
     if (!path) continue
     if (kind.toLowerCase() === "list") {
@@ -48,6 +61,7 @@ export interface LookOptions {
   readonly home?: string
   /** Paths kept unreadable, written as sandbox settings write them (`~`, globs). */
   readonly denyRead: readonly string[]
+  readonly process?: (pid: number) => string
 }
 
 const READ_BYTES = 256 * 1024
@@ -99,6 +113,7 @@ function denied(path: string, options: LookOptions): boolean {
 
 /** What a lookup finds, as text for the reviewer; a reason instead when it cannot be done. */
 export function look(lookup: Lookup, options: LookOptions): string {
+  if (lookup.kind === "process") return options.process?.(lookup.pid) ?? "Process ownership is unavailable."
   // Denied as written and as resolved, before saying whether it is there.
   const full = expand(lookup.path, options)
   const path = real(full)
@@ -119,6 +134,7 @@ export function look(lookup: Lookup, options: LookOptions): string {
     return [...shown, ...(entries.length > shown.length ? [`… ${entries.length - shown.length} more`] : [])].join("\n") || "(empty)"
   }
   if (stat.isDirectory()) return "A directory: list it instead."
+  if (!stat.isFile()) return "Not read: not a regular file."
   const buffer = Buffer.alloc(Math.min(stat.size, READ_BYTES))
   const fd = openSync(path, "r")
   try {

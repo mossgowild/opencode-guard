@@ -1,6 +1,11 @@
-import { appendFileSync, mkdirSync } from "node:fs"
+import { createHash } from "node:crypto"
+import { appendFileSync, mkdirSync, readFileSync, readdirSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join } from "node:path"
+
+export const fingerprint = (text: string): string => createHash("sha256").update(text).digest("hex").slice(0, 16)
+/** A source fingerprint distinguishes working copies without requiring git or a clean checkout. */
+export const reviewRevision = fingerprint([readFileSync(join(import.meta.dir, "../index.ts"), "utf8"), ...readdirSync(import.meta.dir).filter((file) => file.endsWith(".ts")).sort().map((file) => readFileSync(join(import.meta.dir, file), "utf8"))].join("\n"))
 
 /**
  * The review log: one JSON line per review, so which model reaches a verdict,

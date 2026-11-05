@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { commandMatcher, loadAutoReview } from "../../src/autoreview/config.ts"
-import { actionLine, approxTokens, LOOK_ROUNDS, runReview, withLookups, instructions, parseVerdict, renderTranscript, reviewPrompt, transcriptEntries, truncate, withTimeout } from "../../src/autoreview/review.ts"
+import { actionLine, approxTokens, LOOK_ROUNDS, runReview, withLookups, instructions, parseVerdict, renderTranscript, reviewPrompt, transcriptEntries, truncate, withTimeout, reviewProgress } from "../../src/autoreview/review.ts"
 import { tempDir } from "../tmp.ts"
 
 describe("truncate", () => {
@@ -156,16 +156,16 @@ describe("parseVerdict", () => {
   test("lets the action through only on an unambiguous <block>no</block>", () => {
     expect(parseVerdict("<block>no</block>")).toEqual({ allow: true, reason: "" })
     expect(parseVerdict("<block>yes</block><reason> 会写桌面 </reason>")).toEqual({ allow: false, reason: "会写桌面" })
-    expect(parseVerdict("<block>no</block> then <block>yes</block>").allow).toBe(false)
-    expect(parseVerdict("no").allow).toBe(false)
-    expect(parseVerdict('{"outcome": "allow"}').allow).toBe(false)
+    for (const answer of ["<block>no</block> then <block>yes</block>", "no", '{"outcome": "allow"}', "<block>否</block>", "<block>no</block><block>否</block>", "Example: <block>no</block>", '<read path="x"/><block>no</block>', '<block>no</block><reason><block>yes</block></reason>']) expect(parseVerdict(answer)).toBeUndefined()
   })
 })
 
 describe("withTimeout", () => {
   test("gives the answer in time, and nothing once the time is up", async () => {
-    expect(await withTimeout(Promise.resolve("a"), 50)).toBe("a")
-    expect(await withTimeout(Bun.sleep(200).then(() => "late"), 20)).toBeUndefined()
+    expect(await withTimeout(async () => "a", 50)).toBe("a")
+    let signal: AbortSignal | undefined
+    expect(await withTimeout(async (value) => { signal = value; await Bun.sleep(30); return "late" }, 5)).toBeUndefined()
+    expect(signal!.aborted).toBe(true)
   })
 })
 
@@ -180,6 +180,7 @@ describe("loadAutoReview", () => {
       model: { providerID: "magpie", id: "claude/claude-haiku-5-5" },
       policy: "a\n\nb",
       answerSource: expect.any(Function),
+      toolAnswers: [],
     })
   })
 
@@ -188,6 +189,7 @@ describe("loadAutoReview", () => {
       model: { providerID: "p", id: "m", variant: "high" },
       policy: "a",
       answerSource: expect.any(Function),
+      toolAnswers: [],
     })
   })
 
@@ -278,7 +280,7 @@ describe("runReview", () => {
     const replies = [Array.from({ length: 7 }, (_, i) => `<read path="f${i}"/>`).join("\n"), "<block>no</block>"]
     const asked: string[] = []
     const looked: string[] = []
-    const review = await runReview("P", async (prompt) => (asked.push(prompt), replies.shift()!), (lookup) => (looked.push(lookup.path), `text of ${lookup.path}`))
+    const review = await runReview("P", async (prompt) => (asked.push(prompt), replies.shift()!), (lookup) => { if (lookup.kind === "process") throw new Error("unexpected process"); looked.push(lookup.path); return `text of ${lookup.path}` })
     expect(review.outcome).toEqual({ kind: "verdict", verdict: { allow: true, reason: "" } })
     expect(review.rounds).toBe(2)
     expect(looked).toEqual(["f0", "f1", "f2", "f3", "f4"])
@@ -286,7 +288,7 @@ describe("runReview", () => {
   })
 
   test("says why it reached no verdict: an answer with neither, or still looking after the last round", async () => {
-    expect(await runReview("P", async () => "maybe", () => "")).toEqual({ outcome: { kind: "unreadable" }, rounds: 1, answer: "maybe" })
+    expect(await runReview("P", async () => "maybe", () => "")).toEqual({ outcome: { kind: "unreadable" }, rounds: 2, answer: "maybe" })
     let calls = 0
     const review = await runReview("P", async () => (calls++, '<list path="."/>'), () => "x")
     expect(review.outcome).toEqual({ kind: "kept-looking" })

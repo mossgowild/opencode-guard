@@ -14,6 +14,27 @@ export interface AutoReviewConfig {
   readonly policy: string
   /** True for a shell command the user has declared to speak for them: what it prints are the user's answers. */
   readonly answerSource: (command: string) => boolean
+  /** Structured answers returned by tools the user explicitly trusts. */
+  readonly toolAnswers: readonly ToolAnswerSource[]
+}
+
+export interface ToolAnswerSource {
+  readonly tool: string
+  /** Dot-separated path in the tool's JSON result, containing an answered receipt. */
+  readonly answerPath: string
+  /** Required values at dot-separated paths in the tool's input. */
+  readonly when?: Readonly<Record<string, string | number | boolean>>
+}
+
+export function atPath(value: unknown, path: string): unknown {
+  return path.split(".").reduce<unknown>((item, key) => typeof item === "object" && item !== null && Object.hasOwn(item, key) ? (item as Record<string, unknown>)[key] : undefined, value)
+}
+
+function toolAnswerSource(value: unknown): value is ToolAnswerSource {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false
+  const { tool, answerPath, when } = value as Record<string, unknown>
+  const path = (value: unknown) => typeof value === "string" && /^[\w-]+(?:\.[\w-]+)*$/.test(value)
+  return typeof tool === "string" && /^[\w.-]+$/.test(tool) && path(answerPath) && (when === undefined || typeof when === "object" && when !== null && !Array.isArray(when) && Object.entries(when).every(([key, value]) => path(key) && ["string", "number", "boolean"].includes(typeof value)))
 }
 
 /** Characters that join, redirect or expand commands; a wildcard never matches them, so a matching command is that one program run alone. */
@@ -53,13 +74,14 @@ export function loadAutoReview(autoReview: unknown): AutoReviewConfig | undefine
   if (typeof model !== "string" || !/^[^/]+\/.+/.test(model)) throw new Error('autoReview.model must look like "provider/model"')
   if (variant !== undefined && (typeof variant !== "string" || variant === "")) throw new Error("autoReview.variant must be a variant name")
   if (!Array.isArray(policy) || policy.length === 0 || !policy.every((line) => typeof line === "string")) throw new Error("autoReview.policy must be a list of lines")
-  if (answerSources !== undefined && (!Array.isArray(answerSources) || !answerSources.every((source) => typeof source === "string" && source.trim() !== ""))) {
-    throw new Error("autoReview.answerSources must be a list of command patterns")
+  if (answerSources !== undefined && (!Array.isArray(answerSources) || !answerSources.every((source) => typeof source === "string" ? source.trim() !== "" : toolAnswerSource(source)))) {
+    throw new Error("autoReview.answerSources must be a list of command patterns or tool answer sources")
   }
   const slash = model.indexOf("/")
   return {
     model: { providerID: model.slice(0, slash), id: model.slice(slash + 1), ...(variant !== undefined && { variant }) },
     policy: policy.join("\n"),
-    answerSource: commandMatcher(answerSources ?? []),
+    answerSource: commandMatcher((answerSources as unknown[] | undefined ?? []).filter((source): source is string => typeof source === "string")),
+    toolAnswers: (answerSources as unknown[] | undefined ?? []).filter(toolAnswerSource),
   }
 }

@@ -155,5 +155,9 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
   return {
     /** The paths the sandbox keeps unreadable; throws when its settings cannot be read. */
     unreadable: (): readonly string[] => config().filesystem.denyRead,
+    writeScope: () => {
+      const { allowWrite, denyWrite } = config().filesystem
+      return { allowWrite, denyWrite }
+    },
   }
 }

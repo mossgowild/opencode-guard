@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
-import { type AutoReviewConfig, loadAutoReview } from "./config.ts"
+import { type AutoReviewConfig, type ModelRef, loadAutoReview } from "./config.ts"
 import { detectLanguage, words } from "./i18n.ts"
-import { logReview } from "./log.ts"
+import { fingerprint, logReview, reviewRevision } from "./log.ts"
 import { look } from "./look.ts"
+import { Processes } from "./processes.ts"
 import {
   actionLine,
   instructions,
@@ -11,6 +12,9 @@ import {
   type Outcome,
   REVIEW_TIMEOUT_MS,
   type Review,
+  type WriteScope,
+  approxTokens,
+  reviewProgress,
   renderTranscript,
   reviewPrompt,
   runReview,
@@ -36,6 +40,11 @@ export interface AutoReviewOptions {
   readonly section: () => unknown
   /** Paths the reviewer must not read, since what it reads goes to its model's provider; throws when unknown. */
   readonly unreadable?: () => readonly string[]
+  /** The runtime's filesystem settings, as facts rather than additional permission. */
+  readonly writeScope?: () => WriteScope
+  /** Effect-backed generation, since OpenCode's Promise adapter ignores request cancellation. */
+  readonly generate?: (input: { prompt: string; model: ModelRef }, signal: AbortSignal) => Promise<{ text: string }>
+  readonly context?: (sessionID: string, signal: AbortSignal) => Promise<readonly unknown[]>
 }
 
 /** The key in the details of the prompt this module raises, which marks it as its own. */
@@ -58,13 +67,18 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
   const standIns = new Map<string, string>()
   /** Calls whose request the review let through, so their output says so. */
   const approved = new Set<string>()
+  const processes = new Processes()
+  const subscription = new AbortController()
+  void (async () => {
+    for await (const event of ctx.event.subscribe({ signal: subscription.signal })) processes.update(event)
+  })().catch(() => processes.running.clear())
 
-  /** The `autoReview` section: undefined when auto review is off, null when it is on but cannot be used. */
-  function autoReview(): AutoReviewConfig | null | undefined {
+  /** The `autoReview` section, or why it cannot be used; undefined when off. */
+  function autoReview(): AutoReviewConfig | Error | undefined {
     try {
       return loadAutoReview(options.section())
-    } catch {
-      return null
+    } catch (error) {
+      return error instanceof Error ? error : new Error(String(error))
     }
   }
 
@@ -72,30 +86,56 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
   async function review(
     event: { readonly sessionID: string; readonly action: string; readonly resources: readonly string[]; readonly metadata?: Record<string, unknown>; readonly source?: { readonly id: string } },
     config: AutoReviewConfig,
-  ): Promise<Review> {
+  ) {
+    const progress = reviewProgress()
+    const stats = { phase: "context", contextMs: 0, prepareMs: 0, promptTokens: 0, omitted: 0, truncated: 0, instructionsHash: "", scopeHash: "" }
+    let phaseStarted = Date.now()
+    let result: Review
     try {
+      result = (await withTimeout(async (signal) => {
       // The call is already in the session's messages; it goes last, as the action.
-      const messages = (await ctx.session.context({ sessionID: event.sessionID })) as readonly unknown[]
+      let started = Date.now()
+      const messages = options.context ? await options.context(event.sessionID, signal) : await ctx.session.context({ sessionID: event.sessionID }, { signal }) as readonly unknown[]
+      signal.throwIfAborted()
+      stats.contextMs = Date.now() - started
+      stats.phase = "prepare"
+      phaseStarted = Date.now()
+      started = Date.now()
+      let writeScope: WriteScope | undefined
+      try { writeScope = options.writeScope?.() } catch { /* Unknown settings are reported as unavailable. */ }
+      const given = instructions(workspace)
+      stats.instructionsHash = fingerprint(given.join("\n"))
+      stats.scopeHash = fingerprint(JSON.stringify(writeScope ?? null))
       const prompt = reviewPrompt({
         policy: config.policy,
         cwd: workspace,
-        instructions: instructions(workspace),
-        transcript: renderTranscript(transcriptEntries(messages, event.source?.id, config.answerSource)),
+        instructions: given,
+        transcript: renderTranscript(transcriptEntries(messages, event.source?.id, config.answerSource, config.toolAnswers), stats),
         action: actionLine({ action: event.action, resources: event.resources, ...(event.metadata && { metadata: event.metadata }) }),
+        ...(writeScope && { writeScope }),
+        processes: processes.forSession(event.sessionID),
       })
+      stats.prepareMs = Date.now() - started
+      stats.promptTokens = approxTokens(prompt)
+      stats.phase = "model"
       // The reviewer reads nothing when the unreadable paths are unknown.
       const lookAt = (lookup: Parameters<typeof look>[0]) => {
         try {
-          return look(lookup, { cwd: workspace, denyRead: options.unreadable?.() ?? [] })
+          signal.throwIfAborted()
+          return look(lookup, { cwd: workspace, denyRead: options.unreadable?.() ?? [], process: (pid) => processes.inspect(pid, event.sessionID) })
         } catch {
           return "Not read: which paths are kept unreadable is unknown."
         }
       }
-      const ask = async (text: string) => (await ctx.generate.text({ prompt: text, model: config.model })).text
-      return (await withTimeout(runReview(prompt, ask, lookAt), REVIEW_TIMEOUT_MS)) ?? { outcome: { kind: "timeout" }, rounds: 0 }
+      const ask = async (text: string, signal: AbortSignal) => (await (options.generate ? options.generate({ prompt: text, model: config.model }, signal) : ctx.generate.text({ prompt: text, model: config.model }, { signal }))).text
+      return runReview(prompt, ask, lookAt, { signal, progress })
+      }, REVIEW_TIMEOUT_MS)) ?? { outcome: { kind: "timeout" }, rounds: progress.rounds, ...(progress.answer !== undefined && { answer: progress.answer }) }
     } catch (error) {
-      return { outcome: { kind: "error", error: truncate(error instanceof Error ? error.message : String(error), 50) }, rounds: 0 }
+      result = { outcome: { kind: "error", error: truncate(error instanceof Error ? error.message : String(error), 50) }, rounds: progress.rounds, ...(progress.answer !== undefined && { answer: progress.answer }) }
     }
+    if (stats.phase === "context") stats.contextMs = Date.now() - phaseStarted
+    if (stats.phase === "prepare") stats.prepareMs = Date.now() - phaseStarted
+    return { ...result, stats, calls: progress.calls.map(({ started, ...call }, index) => ({ ...call, ...(result.outcome.kind === "timeout" && index === progress.calls.length - 1 && call.status !== "completed" ? { ms: Date.now() - started, status: "timeout" } : call.status === "running" ? { ms: Date.now() - started, status: "interrupted" } : {}) })), lookups: progress.lookups, repairs: progress.repairs }
   }
 
   /** The line on the prompt saying why the review left the request to the user. */
@@ -116,10 +156,11 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
 
   await ctx.permission.hook("evaluate", async (event) => {
     const token = event.metadata?.[STAND_IN]
-    if (typeof token === "string") {
+    if (typeof token === "string" && standIns.has(token)) {
       // This module's own prompt: it shows what the original would have, and the review's reason.
       const message = standIns.get(token)
       if (message !== undefined) event.message = message
+      event.effect = "ask"
       return
     }
     if (event.effect !== "ask") return
@@ -127,19 +168,24 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     const config = autoReview()
     if (config === undefined) return
     let outcome: Outcome | undefined
-    if (config) {
-      const started = Date.now()
+    const reviewID = randomUUID()
+    const started = Date.now()
+    const base = { schemaVersion: 2, reviewID, time: new Date(started).toISOString(), sessionID: event.sessionID, ...(event.source && { callID: event.source.id }), cwd: workspace, action: event.action, resources: truncate(event.resources.join("\n"), 500), codeRevision: reviewRevision, opencodeVersion: ctx.app.version }
+    if (!(config instanceof Error)) {
       const done = await review(event, config)
       outcome = done.outcome
       logReview({
-        time: new Date(started).toISOString(),
-        sessionID: event.sessionID,
-        action: event.action,
-        resources: truncate(event.resources.join("\n"), 500),
+        ...base,
+        type: "review",
+        policyHash: fingerprint(config.policy),
         model: `${config.model.providerID}/${config.model.id}`,
         ...(config.model.variant && { variant: config.model.variant }),
         ms: Date.now() - started,
         rounds: done.rounds,
+        stats: done.stats,
+        calls: done.calls,
+        lookups: done.lookups,
+        repairs: done.repairs,
         outcome: outcome.kind === "verdict" ? (outcome.verdict.allow ? "allow" : "block") : outcome.kind,
         ...(outcome.kind === "verdict" && outcome.verdict.reason && { reason: outcome.verdict.reason }),
         ...(outcome.kind === "error" && { error: outcome.error }),
@@ -150,11 +196,17 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
         if (event.source) approved.add(event.source.id)
         return
       }
+    } else {
+      outcome = { kind: "error", error: `Invalid autoReview configuration: ${truncate(config.message, 50)}` }
+      logReview({ ...base, type: "review", outcome: "error", error: outcome.error, ms: Date.now() - started, rounds: 0 })
     }
     // The prompt shows why the review left it to the user, on a line of its own
     // with a marked label: the message is plain text.
     const stand = randomUUID()
     standIns.set(stand, [event.message, outcome && `${say.review}${why(outcome)}`].filter(Boolean).join("\n"))
+    const prompted = Date.now()
+    let decision = "interrupted"
+    let feedback: string | undefined
     try {
       await ctx.permission.assert({
         sessionID: event.sessionID,
@@ -166,15 +218,22 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
         ...(event.source && { source: event.source }),
       })
       event.effect = "allow"
+      decision = "allow"
     } catch (error) {
       // Declined without a word, the request fails as OpenCode's own prompt
       // would: with OpenCode's error, which ends the agent's step. With a word,
       // the request is denied and what the user said goes back to the agent.
-      if (!isToolError(error)) throw error
+      if (!isToolError(error)) {
+        decision = typeof error === "object" && error !== null && "_tag" in error && error._tag === "Permission.DeclinedError" ? "reject" : "error"
+        throw error
+      }
       event.effect = "deny"
       event.message = error.message
+      decision = "reject-with-feedback"
+      feedback = truncate(error.message, 500)
     } finally {
       standIns.delete(stand)
+      logReview({ ...base, type: "permission", time: new Date().toISOString(), promptedAt: new Date(prompted).toISOString(), decision, ms: Date.now() - prompted, ...(feedback && { feedback }) })
     }
   })
   // An auto-approved call says so above its output.
@@ -182,4 +241,5 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     if (!approved.delete(event.id)) return
     if (event.status === "completed") event.result = { ...event.result, content: withFirstLine(say.autoApproved, event.result.content) }
   })
+  return () => subscription.abort()
 }

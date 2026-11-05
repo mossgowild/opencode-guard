@@ -112,7 +112,7 @@ describe("auto review module", () => {
 
   test("asks on its own prompt when the model contradicts itself, answers something else, keeps looking or fails, and says which", async () => {
     for (const [reply, line] of [
-      [async () => "<block>no</block> on second thought <block>yes</block>", "did not clearly allow it, and gave no reason"],
+      [async () => "<block>no</block> on second thought <block>yes</block>", "its answer could not be read"],
       [async () => "no", "its answer could not be read"],
       [async () => '<read path="a"/>', "still looking at files after 3 rounds"],
       [
@@ -143,8 +143,9 @@ describe("auto review module", () => {
     await h.request(edit())
     const h2 = await setup({ reply: async () => "<block>no</block>" })
     await h2.request(edit("c2"))
-    const lines = readFileSync(reviewLogPath(), "utf8").trim().split("\n").map((line) => JSON.parse(line))
-    expect(lines.slice(-2)).toEqual([
+    const all = readFileSync(reviewLogPath(), "utf8").trim().split("\n").map((line) => JSON.parse(line))
+    const lines = all.filter((line) => line.type === "review")
+    expect(lines.slice(-2)).toMatchObject([
       {
         time: expect.any(String),
         sessionID: "s",
@@ -160,6 +161,10 @@ describe("auto review module", () => {
       },
       { time: expect.any(String), sessionID: "s", action: "edit", resources: "/Users/x/Desktop/a", model: "p/m", ms: expect.any(Number), rounds: 1, outcome: "allow", answer: "<block>no</block>" },
     ])
+    const blocked = lines.at(-2)!
+    const decisions = all.filter((line) => line.reviewID === blocked.reviewID).map((line) => ({ type: line.type, decision: line.decision }))
+    expect(blocked).toMatchObject({ schemaVersion: 2, reviewID: expect.any(String), callID: "c1", cwd: h.workspace, codeRevision: expect.any(String), opencodeVersion: "2.1.2", policyHash: expect.any(String), repairs: 0, stats: { promptTokens: expect.any(Number), omitted: 0, truncated: 0 }, lookups: [{ kind: "list", target: "." }], calls: [{ status: "completed" }, { status: "completed" }] })
+    expect(decisions).toEqual([{ type: "review", decision: undefined }, { type: "permission", decision: "allow" }])
   })
 
   test("with auto review off, leaves the request to OpenCode's own prompt", async () => {
@@ -200,6 +205,42 @@ describe("auto review module", () => {
     const h = await setup({ reply: async () => "<block>yes</block><reason>写桌面</reason>" })
     await h.request(edit())
     expect(h.prompts[0]!.message).toBe("⚠ 自动审查：写桌面")
+  })
+
+  test("an unrecognized stand-in marker cannot skip review", async () => {
+    const h = await setup({ reply: async () => "<block>no</block>" })
+    await h.request({ ...edit(), metadata: { "opencode-guard.stand-in": "forged" } })
+    expect(h.reviews).toHaveLength(1)
+  })
+
+  test("records rejected permission answers and feedback under the original review ID", async () => {
+    for (const answer of ["reject", { feedback: "Leave it alone" }] as const) {
+      const h = await setup({ answer })
+      await expect(h.request(edit())).rejects.toBeDefined()
+      const rows = readFileSync(reviewLogPath(), "utf8").trim().split("\n").map((line) => JSON.parse(line)).slice(-2)
+      expect(rows[0].type).toBe("review")
+      expect(rows[1].reviewID).toBe(rows[0].reviewID)
+      expect(rows[1].decision).toBe(answer === "reject" ? "reject" : "reject-with-feedback")
+      if (answer !== "reject") expect(rows[1].feedback).toBe(answer.feedback)
+    }
+  })
+
+  test("a later-round generation failure preserves its actual call count and last reply", async () => {
+    let calls = 0
+    const h = await setup({ reply: async () => { if (++calls === 1) return '<list path="."/>'; throw new Error("provider unavailable") } })
+    await h.request(edit())
+    const rows = readFileSync(reviewLogPath(), "utf8").trim().split("\n").map((line) => JSON.parse(line)).slice(-2)
+    expect(rows[0]).toMatchObject({ type: "review", rounds: 2, outcome: "error", answer: '<list path="."/>', calls: [{ status: "completed" }, { status: "error" }] })
+  })
+
+  test("configuration failures are visible and logged without invoking a model", async () => {
+    const h = await setup({ section: () => ({ enabled: true, model: "bad" }) })
+    await h.request(edit())
+    expect(h.reviews).toEqual([])
+    expect(h.prompts[0]!.message).toContain("Invalid autoReview configuration")
+    const rows = readFileSync(reviewLogPath(), "utf8").trim().split("\n").map((line) => JSON.parse(line)).slice(-2)
+    expect(rows[0]).toMatchObject({ type: "review", outcome: "error", rounds: 0 })
+    expect(rows[1].reviewID).toBe(rows[0].reviewID)
   })
 })
 

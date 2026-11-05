@@ -41,6 +41,25 @@ OpenCode's terminal prompt for a shell request shows the command but not the req
 
 `model` is `<provider>/<model ID>` as OpenCode lists it. `variant`, optional, is one of that model's variants (such as `"high"`), as OpenCode's own `variant` beside an agent's `model`; without it the model's default is used. `policy` is the user's rules, one string per line: the reviewer allows what they let go ahead and asks for the rest. `answerSources`, optional, lists the commands that speak for the user, such as a script that serves a question page and prints the answers given on it (`"bun ~/tools/ask.ts *"`). Tool output is never shown to the reviewer, as it is the agent's program talking. The output of a shell call that matches one of these patterns and exits with code 0 is the exception: it goes into the transcript as the user's answer, cut to about 4,000 tokens. For a background call, the output comes from the message OpenCode adds when the call ends. A pattern must match the whole command. `*` stands for any run of characters except those that join, redirect or expand commands (`;&|<>$`, backquotes, parentheses, braces, backslashes, newlines), so a matching command is that one program run alone. A word starting `~/` starts in the home directory, in the pattern and in the command alike. Declare only programs the agent cannot change.
 
+`answerSources` also accepts explicitly trusted tools that return structured user answers, alongside the existing command patterns. For example, to include answers submitted on OpenChamber question cards:
+
+```json
+"answerSources": [
+  "bun ~/tools/ask.ts *",
+  {
+    "tool": "openchamber_render",
+    "answerPath": "data.answer",
+    "when": { "parameters.awaitAnswer": true }
+  }
+]
+```
+
+`tool` matches the exact tool name stored in the session. `answerPath` is a dot-separated path in its JSON result; optional `when` entries require exact values at dot-separated paths in the tool's input. The call must complete successfully and its receipt must contain `answered: true` and a nonempty `summary` or `data`. The agent-written question and options are kept separate from the user's choices and notes, each cut to about 4,000 tokens. Rendering without an answer, a reply sent in chat instead, failed calls and ordinary tool output carry no consent. This mechanism is configured, with no product-specific tool names in the implementation.
+
+One 60-second deadline covers the entire review, cancels the actual model request and prevents further lookups or calls. Only a complete, single English protocol verdict is accepted; translated control words, examples or mixed verdicts get one format correction before the request is left to the user. The sandbox's actual writable and denied paths, and process ownership checked against OpenCode lifecycle events and live ancestry, are supplied as facts; the user's authorization rules still apply.
+
+The log is `$XDG_STATE_HOME/opencode-guard/reviews.jsonl` (default `~/.local/state/…`). A `type: "review"` entry records the outcome, actual call count, repairs, per-call timing and prompt size, lookups, truncation counts, working directory, and code, policy and OpenCode versions. A request sent to a permission card also gets a `type: "permission"` entry with its final answer and feedback, linked by `reviewID`. Count only `review` entries when measuring reviews; old entries without `type` are reviews too. Full prompts are not logged; resources and model replies may still contain secrets typed in a command.
+
 Permission rules that go with it (`permissions` in `opencode.json`), so that only what the sandbox does not cover prompts: allow everything, then ask for edits outside the session's directory (OpenCode gives an edit there as an absolute path). A command run outside the sandbox always asks, without a rule:
 
 ```json
