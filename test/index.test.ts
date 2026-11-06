@@ -51,12 +51,12 @@ describe("the two modules wired together", () => {
     expect(out.prompts).toEqual([])
   })
 
-  test("one it does not, the user answers on one prompt: the agent's explanation, the reason, no \"always allow\"", async () => {
+  test("one it does not, the user answers on one prompt with the explanation, reason and session memory", async () => {
     const h = harness({ reply: async () => "<block>yes</block><reason>writes the desktop</reason>" })
     await plugin.setup(h.ctx as never)
     expect((await h.shell("echo hi")).content).toBe("hi")
     expect(h.prompts).toHaveLength(1)
-    expect(h.prompts[0]).toMatchObject({ request: { action: "shell", resources: ["echo hi"] }, message: "Say hi; read-only.\n⚠ Auto review: writes the desktop", alwaysAllow: false })
+    expect(h.prompts[0]).toMatchObject({ request: { action: "shell", resources: ["echo hi"] }, message: `Say hi; read-only.\n⚠ Auto review: writes the desktop\n${i18n.words("en").remember}`, alwaysAllow: true })
     expect(h.ran).toEqual(["echo hi"])
   })
 

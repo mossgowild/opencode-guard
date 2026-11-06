@@ -23,7 +23,7 @@ export type Request = {
 }
 export type Evaluation = Request & { effect: string; message?: string }
 type Hook = (event: any) => Promise<void> | void
-export type Answer = "once" | "reject" | { readonly feedback: string }
+export type Answer = "once" | "always" | "reject" | { readonly feedback: string }
 
 /** OpenCode's shell input, as an Effect struct. */
 export const SHELL_INPUT = Schema.Struct({
@@ -36,7 +36,7 @@ export const toolError = (message: string) => Object.assign(new Error(message), 
 /** What OpenCode's permission check rejects with when the user declines without a word: it ends the agent's step. */
 export const declined = () => Object.assign(new Error(""), { _tag: "Permission.DeclinedError" })
 
-export function harness(options: { reply?: () => Promise<string>; answer?: Answer; effect?: (request: Request) => string; shellEffect?: string } = {}) {
+export function harness(options: { reply?: () => Promise<string>; answer?: Answer | ((request: Request) => Promise<Answer>); effect?: (request: Request) => string; shellEffect?: string; storage?: Map<string, any> } = {}) {
   const workspace = tempDir("plugin")
   const handlers: Record<string, Hook[]> = {}
   const hooks: string[] = []
@@ -49,6 +49,12 @@ export function harness(options: { reply?: () => Promise<string>; answer?: Answe
   const ran: string[] = []
   let call: { id: string; input: Record<string, unknown> } | undefined
   let calls = 0
+  let requests = 0
+  const storage = options.storage ?? new Map<string, any>()
+  const saved = new Map<string, Set<string>>()
+  type Event = { type: string; data: any }
+  const subscribers = new Set<(event: Event) => void>()
+  const emit = (event: Event) => { for (const push of subscribers) push(event) }
   const shellInfo: { input: unknown; description: string } = { input: SHELL_INPUT, description: "Run a command." }
 
   const run = async (name: string, event: unknown) => {
@@ -56,14 +62,23 @@ export function harness(options: { reply?: () => Promise<string>; answer?: Answe
   }
   /** A permission request as OpenCode handles it; resolves allowed, rejects as OpenCode's assert does. */
   async function request(input: Request, effect = options.effect?.(input) ?? "ask"): Promise<void> {
+    if (effect !== "deny" && input.resources.every((resource) => saved.get(input.action)?.has(resource) || saved.get(input.action)?.has("*"))) effect = "allow"
     const event: Evaluation = { ...input, effect }
     await run("permission.evaluate", event)
     decided.push({ request: input, effect: event.effect, ...(event.message !== undefined && { message: event.message }) })
     if (event.effect === "deny") throw toolError(event.message ?? "Denied by a rule.")
     if (event.effect === "allow") return
     prompts.push({ request: input, ...(event.message !== undefined && { message: event.message }), alwaysAllow: (input.save ?? []).length > 0 })
-    const answer = options.answer ?? "once"
-    if (answer === "once") return
+    const id = `per_${String(++requests).padStart(5, "0")}`
+    emit({ type: "permission.asked", data: { ...input, id, message: event.message } })
+    const answer = typeof options.answer === "function" ? await options.answer(input) : options.answer ?? "once"
+    emit({ type: "permission.replied", data: { sessionID: input.sessionID, requestID: id, reply: typeof answer === "string" ? answer : "reject" } })
+    if (answer === "always") {
+      const patterns = saved.get(input.action) ?? new Set<string>()
+      for (const pattern of input.save ?? []) patterns.add(pattern)
+      saved.set(input.action, patterns)
+    }
+    if (answer === "once" || answer === "always") return
     throw answer === "reject" ? declined() : toolError(answer.feedback)
   }
   const hook = (domain: string) => async (name: string, handler: Hook) => {
@@ -73,7 +88,30 @@ export function harness(options: { reply?: () => Promise<string>; answer?: Answe
   const ctx = {
     location: { directory: workspace, project: { directory: workspace } },
     app: { name: "opencode", version: "2.1.2", channel: "latest" },
-    event: { subscribe: async function* () {} },
+    event: { subscribe: async function* ({ signal }: { signal: AbortSignal }) {
+      const queue: Event[] = []
+      let wake: (() => void) | undefined
+      const push = (event: Event) => { queue.push(event); wake?.() }
+      const abort = () => wake?.()
+      subscribers.add(push)
+      signal.addEventListener("abort", abort)
+      try {
+        while (!signal.aborted) {
+          if (!queue.length) await new Promise<void>((resolve) => { wake = resolve })
+          while (queue.length && !signal.aborted) yield queue.shift()!
+        }
+      } finally { subscribers.delete(push); signal.removeEventListener("abort", abort) }
+    } },
+    storage: {
+      get: async (key: string) => storage.get(key),
+      set: async (key: string, value: unknown) => { storage.set(key, structuredClone(value)) },
+      remove: async (key: string) => { storage.delete(key) },
+      scan: async ({ prefix, after, limit = 100 }: { prefix: string; after?: string; limit?: number }) => {
+        const all = [...storage].filter(([key]) => key.startsWith(prefix) && (!after || key > after)).sort(([a], [b]) => a.localeCompare(b))
+        const entries = all.slice(0, limit).map(([key, value]) => ({ key, value }))
+        return { entries, ...(all.length > limit && { next: entries.at(-1)!.key }) }
+      },
+    },
     shell: { hook: hook("shell") },
     permission: { hook: hook("permission"), assert: (input: Request) => request(input) },
     session: {
@@ -116,5 +154,5 @@ export function harness(options: { reply?: () => Promise<string>; answer?: Answe
     await run("tool.execute.after", after)
     return after.result
   }
-  return { ctx, workspace, hooks, handlers, prompts, decided, reviews, received, ran, shellInfo, request, shell, shellTool, run }
+  return { ctx, workspace, hooks, handlers, prompts, decided, reviews, received, ran, shellInfo, request, shell, shellTool, run, storage, saved, emit }
 }

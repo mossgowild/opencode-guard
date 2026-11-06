@@ -5,7 +5,7 @@ import { For } from "solid-js"
 const EDGE = { topLeft: "", bottomLeft: "", vertical: "┃", topRight: "", bottomRight: "", horizontal: " ", bottomT: "", topT: "", cross: "", leftT: "", rightT: "" }
 
 /**
- * The terminal's half of the sandbox module. OpenCode's terminal prompt for a
+ * The terminal's explanations for sandbox escapes and auto review. Its native
  * shell request shows the call's command and never the request's message, so
  * the agent's explanation for leaving the sandbox would not reach the user.
  * This draws it right above the prompt, in the prompt's own colors and edge,
@@ -16,11 +16,12 @@ export default Plugin.define({
   id: "opencode-guard.tui",
   setup(context) {
     const theme = context.theme
-    /** The explanations of the sandbox module's own requests waiting in a session. */
+    /** Explanations for this plugin's pending requests in a session. */
     const explanations = (sessionID: string) =>
       (context.data.session.permission.list(sessionID) ?? []).flatMap((request) => {
         const input = request.metadata?.input as { unsandboxed?: unknown } | undefined
-        return request.action === "shell" && input?.unsandboxed === true && request.message ? [request.message] : []
+        const reviewed = typeof request.metadata?.["opencode-guard.stand-in"] === "string"
+        return (reviewed || request.action === "shell" && input?.unsandboxed === true) && request.message ? [request.message] : []
       })
     context.ui.slot({
       append: "session.composer.top",
@@ -41,7 +42,7 @@ export default Plugin.define({
               <text fg={theme.text.feedback.warning.base} flexShrink={0}>
                 ⚠
               </text>
-              <text fg={theme.text.base}>{explanation}</text>
+              <text fg={theme.text.base}>{explanation.replace(/^⚠\s*/, "")}</text>
             </box>
           )}
         </For>

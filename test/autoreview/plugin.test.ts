@@ -4,6 +4,7 @@ import { join } from "node:path"
 import { setupAutoReview, withFirstLine } from "../../src/autoreview/index.ts"
 import * as i18n from "../../src/autoreview/i18n.ts"
 import { reviewLogPath } from "../../src/autoreview/log.ts"
+import { rememberPattern, memoryPrefix } from "../../src/autoreview/memory.ts"
 import * as review from "../../src/autoreview/review.ts"
 import { type Evaluation, harness, type Request } from "../harness.ts"
 
@@ -83,17 +84,17 @@ describe("auto review module", () => {
     expect(h.reviews[0]!.model).toEqual({ providerID: "p", id: "m", variant: "high" })
   })
 
-  test("what the review does not let through, the user answers on a prompt of its own, without \"always allow\"", async () => {
+  test("what the review does not let through offers session review memory, never the original wildcard", async () => {
     const h = await setup({ reply: async () => "<block>yes</block><reason>writes the desktop</reason>" })
     const original = { ...edit(), effect: "ask", message: "From the agent." }
     await h.run("permission.evaluate", original)
     expect(original.effect).toBe("allow")
     expect(h.prompts).toHaveLength(1)
     const [prompt] = h.prompts
-    expect(prompt!.alwaysAllow).toBe(false)
-    expect(prompt!.message).toBe("From the agent.\n⚠ Auto review: writes the desktop")
+    expect(prompt!.alwaysAllow).toBe(true)
+    expect(prompt!.message).toBe(`From the agent.\n⚠ Auto review: writes the desktop\n${i18n.words("en").remember}`)
     const { save: _, ...rest } = edit()
-    expect(prompt!.request).toEqual({ ...rest, metadata: { ...rest.metadata, "opencode-guard.stand-in": expect.any(String) } })
+    expect(prompt!.request).toEqual({ ...rest, save: [rememberPattern("en")], metadata: { ...rest.metadata, "opencode-guard.stand-in": expect.any(String) } })
     // Its own prompt is not reviewed again.
     expect(h.reviews).toHaveLength(1)
   })
@@ -125,16 +126,17 @@ describe("auto review module", () => {
       const h = await setup({ reply })
       await h.run("permission.evaluate", { ...edit(), effect: "ask", message: "From the agent." })
       expect(h.prompts).toHaveLength(1)
-      expect(h.prompts[0]!.alwaysAllow).toBe(false)
-      expect(h.prompts[0]!.message).toBe(`From the agent.\n⚠ Auto review: ${line}`)
+      expect(h.prompts[0]!.alwaysAllow).toBe(true)
+      expect(h.prompts[0]!.message).toBe(`From the agent.\n⚠ Auto review: ${line}\n${i18n.words("en").remember}`)
     }
   })
 
   test("says so when the review reaches no verdict in time", async () => {
-    restore.push(spyOn(review, "withTimeout").mockImplementation(async () => undefined))
+    const timeout = review.withTimeout
+    restore.push(spyOn(review, "withTimeout").mockImplementation((run, ms) => ms === review.REVIEW_TIMEOUT_MS ? Promise.resolve(undefined) : timeout(run, ms)))
     const h = await setup()
     await h.request(edit())
-    expect(h.prompts[0]!.message).toBe("⚠ Auto review: no verdict within 60 seconds")
+    expect(h.prompts[0]!.message).toBe(`⚠ Auto review: no verdict within 60 seconds\n${i18n.words("en").remember}`)
   })
 
   test("logs every review: what it reviewed, with which model, how long it took and how it ended", async () => {
@@ -183,7 +185,7 @@ describe("auto review module", () => {
       const h = await setup({ section })
       await h.request(edit())
       expect(h.reviews).toEqual([])
-      expect(h.prompts.map((prompt) => prompt.alwaysAllow)).toEqual([false])
+      expect(h.prompts.map((prompt) => prompt.alwaysAllow)).toEqual([true])
     }
   })
 
@@ -204,7 +206,7 @@ describe("auto review module", () => {
     language = "zh"
     const h = await setup({ reply: async () => "<block>yes</block><reason>写桌面</reason>" })
     await h.request(edit())
-    expect(h.prompts[0]!.message).toBe("⚠ 自动审查：写桌面")
+    expect(h.prompts[0]!.message).toBe(`⚠ 自动审查：写桌面\n${i18n.words("zh").remember}`)
   })
 
   test("an unrecognized stand-in marker cannot skip review", async () => {
@@ -241,6 +243,103 @@ describe("auto review module", () => {
     const rows = readFileSync(reviewLogPath(), "utf8").trim().split("\n").map((line) => JSON.parse(line)).slice(-2)
     expect(rows[0]).toMatchObject({ type: "review", outcome: "error", rounds: 0 })
     expect(rows[1].reviewID).toBe(rows[0].reviewID)
+  })
+
+  test("always records the actual card decision and supplies it to the next review, without bypassing review", async () => {
+    const h = await setup({ answer: "always" })
+    await h.run("permission.evaluate", { ...edit(), effect: "ask", message: "Change this file." })
+    expect(structuredClone([...h.storage.values()])).toMatchObject([{ action: "edit", resources: edit().resources, details: expect.stringContaining("+a"), message: expect.stringContaining("Change this file.") }])
+    expect([...h.saved.get("edit")!]).toEqual([rememberPattern("en")])
+    await h.request(edit("c2"))
+    expect(h.reviews).toHaveLength(2)
+    expect(h.prompts).toHaveLength(2)
+    expect(h.reviews[1]!.prompt).toContain('"message":"Change this file.')
+    expect(h.reviews[1]!.prompt).toContain("A later user restriction or revocation in the transcript takes precedence")
+    const rows = readFileSync(reviewLogPath(), "utf8").trim().split("\n").map((line) => JSON.parse(line))
+    expect(rows.at(-1).decision).toBe("always")
+  })
+
+  test("once, rejection and automatic approval create no standing consent", async () => {
+    for (const answer of ["once", "reject", { feedback: "No" }] as const) {
+      const h = await setup({ answer })
+      await h.request(edit()).catch(() => {})
+      expect(h.storage.size).toBe(0)
+    }
+    const h = await setup({ answer: "always", reply: async () => "<block>no</block>" })
+    await h.request(edit())
+    expect(h.storage.size).toBe(0)
+  })
+
+  test("memory is session-scoped and survives reload and compaction", async () => {
+    const storage = new Map()
+    const original = await setup({ answer: "always", storage })
+    await original.request(edit())
+    const h = await setup({ storage })
+    h.ctx.session.context = async () => [{ type: "compaction", summary: "The agent's summary, without the old approval." }] as any
+    await h.request(edit("c2"))
+    expect(h.reviews[0]!.prompt).toContain('"requestID":"per_00001"')
+    await h.request({ ...edit("c3"), sessionID: "other" })
+    expect(h.reviews[1]!.prompt).toContain("# Remembered permission decisions in this session\n(none)")
+    expect(h.reviews[1]!.prompt).not.toContain('"requestID":"per_00001"')
+  })
+
+  test("concurrent always answers retain both receipts and cannot be forged by unrelated events", async () => {
+    const h = await setup({ answer: "always" })
+    await Promise.all([h.request(edit("c1")), h.request({ ...edit("c2"), resources: ["/another/file"] })])
+    expect(h.storage.size).toBe(2)
+    h.emit({ type: "permission.replied", data: { sessionID: "s", requestID: "forged", reply: "always" } })
+    await h.request(edit("c3"))
+    expect(h.storage.size).toBe(3)
+    expect(h.reviews[2]!.prompt).toContain('"requestID":"per_00001"')
+    expect(h.reviews[2]!.prompt).toContain('"requestID":"per_00002"')
+    expect(h.reviews[2]!.prompt).not.toContain('"requestID":"forged"')
+  })
+
+  test("a request naming a saved marker still asks, including when review has since been switched off", async () => {
+    let enabled = true
+    const h = await setup({ answer: "always", section: () => ({ ...SECTION, enabled }) })
+    await h.request(edit())
+    for (const on of [true, false]) {
+      enabled = on
+      await h.request({ ...edit(), resources: [rememberPattern("en")], save: undefined })
+      expect(h.prompts).toHaveLength(on ? 2 : 3)
+    }
+    expect(h.reviews).toHaveLength(2)
+  })
+
+  test("keeps the native button label short and protects previously saved markers", async () => {
+    expect(rememberPattern("zh")).toBe("自动同意")
+    expect(rememberPattern("en")).toBe("Auto approve")
+    const h = await setup({ section: () => undefined })
+    for (const resource of ["自动审查", "Auto review", "同意", "Allow", "[审查记忆：当前会话]", "[review memory: current session]"]) {
+      await h.request({ ...edit(), resources: [resource] }, "allow")
+    }
+    expect(h.prompts).toHaveLength(6)
+    expect(h.reviews).toHaveLength(0)
+  })
+
+  test("reads all pages of remembered permissions", async () => {
+    const h = await setup()
+    for (let i = 0; i < 105; i++) h.storage.set(`${memoryPrefix("s")}${String(i).padStart(4, "0")}`, { approvedTarget: `target-${i}` })
+    await h.request(edit())
+    expect(h.reviews[0]!.prompt).toContain('"approvedTarget":"target-0"')
+    expect(h.reviews[0]!.prompt).toContain('"approvedTarget":"target-104"')
+  })
+
+  test("a failed receipt write cannot silently report successful remembering", async () => {
+    const h = await setup({ answer: "always" })
+    h.ctx.storage.set = async () => { throw new Error("storage unavailable") }
+    await expect(h.request(edit())).rejects.toThrow("storage unavailable")
+    expect(h.storage.size).toBe(0)
+  })
+
+  test("a missing reply receipt fails closed instead of silently forgetting an always decision", async () => {
+    const timeout = review.withTimeout
+    restore.push(spyOn(review, "withTimeout").mockImplementation((run, ms) => timeout(run, ms === 5_000 ? 5 : ms)))
+    const h = await setup()
+    h.ctx.permission.assert = async () => {}
+    await expect(h.request(edit())).rejects.toThrow("review memory could not be confirmed")
+    expect(h.storage.size).toBe(0)
   })
 })
 

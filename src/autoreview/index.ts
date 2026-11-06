@@ -4,6 +4,7 @@ import { type AutoReviewConfig, type ModelRef, loadAutoReview } from "./config.t
 import { detectLanguage, words } from "./i18n.ts"
 import { fingerprint, logReview, reviewRevision } from "./log.ts"
 import { look } from "./look.ts"
+import { isRememberPattern, memoryPrefix, rememberedPermissions, rememberPattern } from "./memory.ts"
 import { Processes } from "./processes.ts"
 import {
   actionLine,
@@ -28,8 +29,8 @@ import {
  * that would prompt, whoever raised it. A model reviews it first under the
  * user's rules (see review.ts) and may let it through; anything else the user
  * answers on a prompt this module raises in its place: the same action,
- * resources and details, without `save`, so no prompt offers "always allow"
- * and nothing the user allows once widens to a saved rule. With auto review off
+ * resources and details. "Always allow" records the decision for this session's
+ * later reviews, never a rule allowing the real resources. With auto review off
  * the module leaves every request to OpenCode.
  */
 
@@ -62,16 +63,55 @@ export function withFirstLine<Part>(line: string, content: string | readonly Par
 
 export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOptions) {
   const { workspace } = options
-  const say = words(detectLanguage())
-  /** The messages of this module's own prompts, by the token in their details. */
-  const standIns = new Map<string, string>()
+  const language = detectLanguage()
+  const say = words(language)
+  /** This module's own prompts, by the token in their details. */
+  type StandIn = {
+    message: string
+    sessionID: string
+    action: string
+    resources: readonly string[]
+    details: string
+    requestID?: string
+    reply?: string
+    receipt: ReturnType<typeof Promise.withResolvers<void>>
+  }
+  const standIns = new Map<string, StandIn>()
+  const pending = new Map<string, StandIn>()
   /** Calls whose request the review let through, so their output says so. */
   const approved = new Set<string>()
   const processes = new Processes()
   const subscription = new AbortController()
   void (async () => {
-    for await (const event of ctx.event.subscribe({ signal: subscription.signal })) processes.update(event)
-  })().catch(() => processes.running.clear())
+    for await (const event of ctx.event.subscribe({ signal: subscription.signal })) {
+      processes.update(event)
+      if (event.type === "permission.asked") {
+        const token = event.data.metadata?.[STAND_IN]
+        const stand = typeof token === "string" ? standIns.get(token) : undefined
+        if (stand && stand.sessionID === event.data.sessionID) {
+          stand.requestID = event.data.id
+          pending.set(event.data.id, stand)
+        }
+      } else if (event.type === "permission.replied") {
+        const stand = pending.get(event.data.requestID)
+        if (!stand || stand.sessionID !== event.data.sessionID) continue
+        pending.delete(event.data.requestID)
+        stand.reply = event.data.reply
+        try {
+          if (event.data.reply === "always") await ctx.storage.set(`${memoryPrefix(stand.sessionID)}${event.data.requestID}`, {
+            time: new Date().toISOString(), requestID: event.data.requestID,
+            action: stand.action, resources: [...stand.resources], details: stand.details, message: stand.message,
+          })
+          stand.receipt.resolve()
+        } catch (error) { stand.receipt.reject(error) }
+      }
+    }
+  })().catch((error) => {
+    for (const stand of standIns.values()) stand.receipt.reject(error)
+  }).finally(() => {
+    processes.running.clear()
+    for (const stand of standIns.values()) stand.receipt.reject(new Error("Permission event stream ended."))
+  })
 
   /** The `autoReview` section, or why it cannot be used; undefined when off. */
   function autoReview(): AutoReviewConfig | Error | undefined {
@@ -96,6 +136,7 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
       // The call is already in the session's messages; it goes last, as the action.
       let started = Date.now()
       const messages = options.context ? await options.context(event.sessionID, signal) : await ctx.session.context({ sessionID: event.sessionID }, { signal }) as readonly unknown[]
+      const permissions = await rememberedPermissions(ctx.storage, event.sessionID, signal)
       signal.throwIfAborted()
       stats.contextMs = Date.now() - started
       stats.phase = "prepare"
@@ -114,6 +155,7 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
         action: actionLine({ action: event.action, resources: event.resources, ...(event.metadata && { metadata: event.metadata }) }),
         ...(writeScope && { writeScope }),
         processes: processes.forSession(event.sessionID),
+        permissions,
       })
       stats.prepareMs = Date.now() - started
       stats.promptTokens = approxTokens(prompt)
@@ -156,13 +198,16 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
 
   await ctx.permission.hook("evaluate", async (event) => {
     const token = event.metadata?.[STAND_IN]
-    if (typeof token === "string" && standIns.has(token)) {
+    const own = typeof token === "string" ? standIns.get(token) : undefined
+    if (own && own.sessionID === event.sessionID && own.action === event.action && own.resources.length === event.resources.length && own.resources.every((resource, index) => resource === event.resources[index])) {
       // This module's own prompt: it shows what the original would have, and the review's reason.
-      const message = standIns.get(token)
-      if (message !== undefined) event.message = message
+      event.message = own.message
       event.effect = "ask"
       return
     }
+    // A saved memory marker is never permission for a real request, even when
+    // auto review is later disabled or a caller names the reserved resource.
+    if (event.resources.some(isRememberPattern)) event.effect = "ask"
     if (event.effect !== "ask") return
     // Off, OpenCode asks as it would; on but unusable, the user answers on this module's prompt unreviewed.
     const config = autoReview()
@@ -203,7 +248,15 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     // The prompt shows why the review left it to the user, on a line of its own
     // with a marked label: the message is plain text.
     const stand = randomUUID()
-    standIns.set(stand, [event.message, outcome && `${say.review}${why(outcome)}`].filter(Boolean).join("\n"))
+    const receipt = Promise.withResolvers<void>()
+    // A rejection may end assert before the receipt is awaited.
+    void receipt.promise.catch(() => {})
+    const prompt: StandIn = {
+      message: [event.message, outcome && `${say.review}${why(outcome)}`, say.remember].filter(Boolean).join("\n"),
+      sessionID: event.sessionID, action: event.action, resources: [...event.resources],
+      details: actionLine(event), receipt,
+    }
+    standIns.set(stand, prompt)
     const prompted = Date.now()
     let decision = "interrupted"
     let feedback: string | undefined
@@ -213,12 +266,18 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
         ...(event.agent && { agent: event.agent }),
         action: event.action,
         resources: [...event.resources],
-        // No `save`: without it the prompt offers no "always allow".
+        // Native clients show "always" for this literal marker. It cannot
+        // grant access to the request's actual resources.
+        save: [rememberPattern(language)],
         metadata: { ...event.metadata, [STAND_IN]: stand },
         ...(event.source && { source: event.source }),
       })
+      // The host publishes the reply before resolving assert. Wait for our
+      // subscriber to persist it before another request can be reviewed.
+      const confirmed = await withTimeout(async () => { await receipt.promise; return true }, 5_000)
+      if (!confirmed) throw new Error("Permission reply was not received; review memory could not be confirmed.")
       event.effect = "allow"
-      decision = "allow"
+      decision = prompt.reply === "always" ? "always" : "allow"
     } catch (error) {
       // Declined without a word, the request fails as OpenCode's own prompt
       // would: with OpenCode's error, which ends the agent's step. With a word,
@@ -233,6 +292,7 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
       feedback = truncate(error.message, 500)
     } finally {
       standIns.delete(stand)
+      if (prompt.requestID) pending.delete(prompt.requestID)
       logReview({ ...base, type: "permission", time: new Date().toISOString(), promptedAt: new Date(prompted).toISOString(), decision, ms: Date.now() - prompted, ...(feedback && { feedback }) })
     }
   })
