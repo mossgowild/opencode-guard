@@ -6,12 +6,12 @@ import type { Language } from "./i18n.ts"
  * Even an actual request for one must still ask (see the evaluate hook).
  */
 const PATTERNS: Record<Language, string> = {
-  en: "Auto approve",
-  zh: "自动同意",
+  en: "Allow",
+  zh: "允许",
 }
 
 export const rememberPattern = (language: Language): string => PATTERNS[language]
-export const isRememberPattern = (resource: string): boolean => [...Object.values(PATTERNS), "Auto review", "自动审查", "Allow", "同意", "[review memory: current session]", "[审查记忆：当前会话]"].includes(resource)
+export const isRememberPattern = (resource: string): boolean => [...Object.values(PATTERNS), "Auto approve task", "本任务自动同意", "Auto approve", "自动同意", "Auto review", "自动审查", "同意", "[review memory: current session]", "[审查记忆：当前会话]"].includes(resource)
 export const memoryPrefix = (sessionID: string): string => `autoReview:always:${sessionID}:`
 
 /** Each receipt has its own key, so concurrent answers cannot overwrite one another. */

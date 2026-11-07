@@ -253,7 +253,7 @@ describe("auto review module", () => {
     await h.request(edit("c2"))
     expect(h.reviews).toHaveLength(2)
     expect(h.prompts).toHaveLength(2)
-    expect(h.reviews[1]!.prompt).toContain('"message":"Change this file.')
+    expect(h.reviews[1]!.prompt).toContain('"prior_card_context":"Change this file.')
     expect(h.reviews[1]!.prompt).toContain("A later user restriction or revocation in the transcript takes precedence")
     const rows = readFileSync(reviewLogPath(), "utf8").trim().split("\n").map((line) => JSON.parse(line))
     expect(rows.at(-1).decision).toBe("always")
@@ -279,7 +279,7 @@ describe("auto review module", () => {
     await h.request(edit("c2"))
     expect(h.reviews[0]!.prompt).toContain('"requestID":"per_00001"')
     await h.request({ ...edit("c3"), sessionID: "other" })
-    expect(h.reviews[1]!.prompt).toContain("# Remembered permission decisions in this session\n(none)")
+    expect(h.reviews[1]!.prompt).toContain("\n(none)\n\n# Transcript")
     expect(h.reviews[1]!.prompt).not.toContain('"requestID":"per_00001"')
   })
 
@@ -308,13 +308,13 @@ describe("auto review module", () => {
   })
 
   test("keeps the native button label short and protects previously saved markers", async () => {
-    expect(rememberPattern("zh")).toBe("自动同意")
-    expect(rememberPattern("en")).toBe("Auto approve")
+    expect(rememberPattern("zh")).toBe("允许")
+    expect(rememberPattern("en")).toBe("Allow")
     const h = await setup({ section: () => undefined })
-    for (const resource of ["自动审查", "Auto review", "同意", "Allow", "[审查记忆：当前会话]", "[review memory: current session]"]) {
+    for (const resource of ["本任务自动同意", "Auto approve task", "自动同意", "Auto approve", "自动审查", "Auto review", "同意", "Allow", "[审查记忆：当前会话]", "[review memory: current session]"]) {
       await h.request({ ...edit(), resources: [resource] }, "allow")
     }
-    expect(h.prompts).toHaveLength(6)
+    expect(h.prompts).toHaveLength(10)
     expect(h.reviews).toHaveLength(0)
   })
 

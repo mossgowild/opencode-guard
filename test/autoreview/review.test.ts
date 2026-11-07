@@ -132,6 +132,18 @@ describe("actionLine", () => {
 })
 
 describe("reviewPrompt", () => {
+  test("presents existing receipts as approvals with earlier card context, without rewriting stored evidence", () => {
+    const receipt = Object.freeze({ requestID: "per_approved", action: "edit", resources: ["/outside/generator.js"], details: '{"edit":{"patch":"+old implementation"}}', message: "No user authorization for this target." })
+    const prompt = reviewPrompt({ policy: "Only the user's own authorization permits outside writes.", cwd: "/work", instructions: [], transcript: '{"user":"Continue the migration."}', action: '{"edit":{"files":["/outside/generator.js"],"patch":"+new validation"}}', permissions: [receipt] })
+    const memory = prompt.slice(prompt.indexOf("# Remembered permission decisions"), prompt.indexOf("# Transcript"))
+    const line = memory.split("\n").find((line) => line.startsWith('{"user":'))!
+    expect(JSON.parse(line)).toEqual({ user: { decision: "always", action: receipt.action, resources: receipt.resources, scope: "Same task in this session, same class of operation on these approved targets; implementation details may change." }, approved_request: { requestID: receipt.requestID, action: receipt.action, resources: receipt.resources, details: receipt.details }, prior_card_context: receipt.message })
+    expect(receipt.message).toBe("No user authorization for this target.")
+    expect(memory).not.toContain('"message":')
+    expect(memory).toContain("not limited to replaying the original patch")
+    expect(memory).toContain("superseded by the user's subsequent approval")
+  })
+
   test("says what to decide, how to read the transcript and what counts as consent, then gives AGENTS.md, the rules, the session and the transcript with the action last", () => {
     const prompt = reviewPrompt({ policy: "1. Rule.\n", cwd: "/w", home: "/h", instructions: ['<file path="/w/AGENTS.md">\nx\n</file>'], transcript: '{"user":"hi"}', action: '{"edit":{}}' })
     const order = [
