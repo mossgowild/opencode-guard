@@ -1,5 +1,8 @@
+import { lstatSync, realpathSync, statSync } from "node:fs"
 import { homedir } from "node:os"
-import { dirname, join, resolve } from "node:path"
+import { basename, dirname, isAbsolute, join, resolve } from "node:path"
+import { macGetMandatoryDenyEntries } from "@anthropic-ai/sandbox-runtime/dist/sandbox/macos-sandbox-utils.js"
+import { containsGlobChars, denyGlobRegex, expandTilde, globToRegex, isAtOrUnder, normalizePathForSandbox, removeTrailingGlobSuffix } from "@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-utils.js"
 
 /**
  * Paths inside a workspace that stay read-only: whoever writes them changes
@@ -49,4 +52,67 @@ function claudeProtectedPaths(workspace: string): string[] {
 /** Paths Claude Code's sandbox does not let commands read. */
 export function claudeUnreadable(): string[] {
   return CLAUDE_SECRETS.map((path) => join(homedir(), ".claude", path))
+}
+
+/** Resolve existing parents before appending a new file's missing suffix. */
+function editTarget(path: string): string {
+  const missing: string[] = []
+  for (;;) {
+    try {
+      const real = realpathSync(path)
+      const stat = statSync(real)
+      if (missing.length ? !stat.isDirectory() : !stat.isFile() || stat.nlink > 1) throw new Error("Not an unambiguous file target")
+      return join(real, ...missing)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+      // A dangling symlink must not be treated as a new file at its own name.
+      try { lstatSync(path); throw new Error("Unresolved symlink") } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+      }
+      const name = basename(path)
+      if (!name || name === "." || name === ".." || dirname(path) === path) throw new Error("Unresolved parent")
+      missing.unshift(name)
+      path = dirname(path)
+    }
+  }
+}
+
+type PathEntry = ReturnType<typeof macGetMandatoryDenyEntries>[number]
+
+/** Use the pinned sandbox runtime's macOS matching rules, including anchored built-in denies. */
+function pathMatcher(entry: PathEntry, deny: boolean): (path: string) => boolean {
+  if (!entry.glob) return (path) => isAtOrUnder(deny ? path.toLowerCase() : path, deny ? entry.path.toLowerCase() : entry.path)
+  const compile = deny ? denyGlobRegex : globToRegex
+  const pattern = entry.anchor === undefined ? compile(entry.path) : `^${RegExp.escape(entry.anchor)}${compile(entry.path.slice(entry.anchor.length)).slice(1)}`
+  const regex = new RegExp(pattern, deny ? "i" : "")
+  return (path) => regex.test(path)
+}
+
+function writeEntry(path: string): PathEntry {
+  path = removeTrailingGlobSuffix(path)
+  if (!path || path.includes("\0")) throw new Error("Invalid write path")
+  const glob = containsGlobChars(path)
+  return { glob, path: normalizePathForSandbox(path, { literal: !glob }) }
+}
+
+/** Only grant an ask request when every actual file is within the shared writable scope. */
+export function writableEdits(resources: readonly string[], workspace: string, scope: { readonly allowWrite: readonly string[]; readonly denyWrite: readonly string[] }): boolean {
+  // This plugin's supported backend is macOS; do not approximate another backend's rules.
+  if (process.platform !== "darwin" || resources.length === 0) return false
+  try {
+    const allows = scope.allowWrite.map((path) => pathMatcher(writeEntry(path), false))
+    const denies = [...scope.denyWrite.map(writeEntry), ...macGetMandatoryDenyEntries()].map((entry) => pathMatcher(entry, true))
+    return resources.every((resource) => {
+      if (typeof resource !== "string" || !resource || resource.includes("\0")) return false
+      const expanded = expandTilde(resource)
+      // Do not fold '..' across a symlink before resolving it on disk.
+      const full = isAbsolute(expanded) ? expanded : `${workspace}/${expanded}`
+      const target = editTarget(full)
+      const spelling = normalizePathForSandbox(full, { literal: true })
+      return !denies.some((matches) => matches(spelling) || matches(target)) && allows.some((matches) => matches(target))
+    })
+  } catch {
+    // An unreadable path, invalid pattern or ambiguous link keeps the original permission decision.
+    return false
+  }
 }

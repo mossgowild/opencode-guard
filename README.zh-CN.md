@@ -18,6 +18,20 @@
 
 可写的工作区只有会话自己的目录，不是 OpenCode 的项目目录：后者是所在 git 仓库的根，可能大得多。
 
+要让 `edit`、`write` 和 `patch` 共用这份可写范围，在 `opencode-guard.json` 中设置 `sandbox.autoAllowEditInWritablePaths: true`（默认关闭）。路径仍只写在 `sandbox.filesystem.allowWrite` 和 `denyWrite`，不必再维护一份 `edit` 放行名单。插件每次请求重读：OpenCode 判为“问”时，只有全部目标的真实路径都在有效可写范围内，且不在显式及内置拒写范围内，才跳过卡片和审查模型。OpenCode 明确配置的 `deny` 仍然拒绝。混合补丁、无效配置、无法解析的链接、硬链接文件及范围外路径沿用原有许可处理；原本已被 OpenCode 放行的请求也保持原判定。这是许可层的免审，文件工具仍未运行在系统沙箱中。
+
+```json
+"sandbox": {
+  "autoAllowEditInWritablePaths": true,
+  "filesystem": {
+    "allowWrite": ["/tmp"],
+    "denyWrite": ["/tmp/keep-read-only"]
+  }
+}
+```
+
+示例只展示相关字段，已有的其他沙箱设置照常保留。匹配复用已安装版本的沙箱库的 macOS 路径规则，解析符号链接和新文件已经存在的父目录；补丁提供的源路径、目标路径都要通过。免审范围只取显式配置的可写路径与会话目录，不额外加入沙箱库为命令运行开放的系统路径。
+
 在 OpenCode 的插件目录里放一个目录来加载插件：`~/.config/opencode/plugins/opencode-guard/`，里面两个一行的转发文件，`index.ts` 给服务端，`tui.tsx` 给终端界面。
 
 ```js

@@ -19,6 +19,20 @@ An OpenCode 2 plugin (macOS, OpenCode 2.0.32 or later) that runs OpenCode's shel
 
 Only the session's own directory is writable as the workspace, not OpenCode's project directory: that is the enclosing git root, which can be far wider.
 
+To share that writable scope with `edit`, `write` and `patch`, set `sandbox.autoAllowEditInWritablePaths` to `true` in `opencode-guard.json` (default: `false`). Keep paths in `sandbox.filesystem.allowWrite` and `denyWrite`; no duplicate `edit` allowlist is needed. The plugin re-reads the setting for each request. When OpenCode would ask, it skips both the card and the review model only if every affected file resolves inside the effective writable scope, outside explicit and built-in write protections. A configured OpenCode `deny` still denies. Mixed patches, invalid settings, unresolved links, hard-linked files and paths outside the scope keep their existing permission handling. Existing OpenCode `allow` decisions are unchanged. This is a permission shortcut; file tools do not run inside the OS sandbox.
+
+```json
+"sandbox": {
+  "autoAllowEditInWritablePaths": true,
+  "filesystem": {
+    "allowWrite": ["/tmp"],
+    "denyWrite": ["/tmp/keep-read-only"]
+  }
+}
+```
+
+The example shows only the relevant fields; retain the rest of your sandbox settings. Matching uses the pinned sandbox runtime's macOS path rules, resolves symbolic links and existing parents of new files, and checks all source and destination paths supplied by a patch. Only explicitly configured writable paths plus the session's workspace participate; the runtime's extra system paths are not added to this shortcut.
+
 Load the plugin as a directory in an OpenCode plugin directory, `~/.config/opencode/plugins/opencode-guard/`, with two one-line forwarders: `index.ts` for the server and `tui.tsx` for the terminal.
 
 ```js

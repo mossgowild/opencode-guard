@@ -1,18 +1,22 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import { join } from "node:path"
 import * as i18n from "../src/autoreview/i18n.ts"
 import * as config from "../src/config.ts"
 import { setup } from "../src/index.ts"
 import { harness } from "./harness.ts"
+import { tempDir } from "./tmp.ts"
 
 const AUTO = { enabled: true, model: "p/m", policy: ["Allow read-only actions."] }
 const plugin = { setup }
 
 let autoReview: unknown
+let sandbox: unknown
 const restore: { mockRestore: () => void }[] = []
 beforeEach(() => {
   autoReview = AUTO
+  sandbox = {}
   restore.push(
-    spyOn(config, "readConfigFile").mockImplementation(() => ({ sandbox: {}, ...(autoReview !== undefined && { autoReview }) })),
+    spyOn(config, "readConfigFile").mockImplementation(() => ({ sandbox, ...(autoReview !== undefined && { autoReview }) })),
     spyOn(i18n, "detectLanguage").mockImplementation(() => "en"),
   )
 })
@@ -49,6 +53,25 @@ describe("the two modules wired together", () => {
     expect((await out.shell("echo hi")).content).toBe("Auto-approved\nhi")
     expect(out.reviews).toHaveLength(1)
     expect(out.prompts).toEqual([])
+  })
+
+  test("shared writable edits skip both the reviewer and the card; mixed or protected targets still review", async () => {
+    const allowed = tempDir("shared-edits")
+    sandbox = { autoAllowEditInWritablePaths: true, filesystem: { allowWrite: [allowed] } }
+    const h = harness()
+    const stop = await plugin.setup(h.ctx as never)
+    const request = { sessionID: "s", action: "edit", resources: [join(allowed, "new/file.ts")] }
+    try {
+      await h.request(request)
+      expect(h.reviews).toHaveLength(0)
+      expect(h.prompts).toHaveLength(0)
+      for (const resources of [[request.resources[0]!, "/outside/file.ts"], [".opencode/plugin.ts"], ["Allow"]]) await h.request({ ...request, resources })
+      expect(h.reviews).toHaveLength(3)
+      expect(h.prompts).toHaveLength(3)
+      autoReview = undefined
+      await h.request(request)
+      expect(h.prompts).toHaveLength(3)
+    } finally { stop() }
   })
 
   test("one it does not, the user answers on one prompt with the explanation, reason and session memory", async () => {

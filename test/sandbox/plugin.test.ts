@@ -1,7 +1,11 @@
 import { describe, expect, test } from "bun:test"
+import { linkSync, mkdirSync, symlinkSync, writeFileSync } from "node:fs"
+import { join } from "node:path"
 import { Schema } from "effect"
 import { setupSandbox } from "../../src/sandbox/index.ts"
+import { writableEdits } from "../../src/sandbox/paths.ts"
 import { harness } from "../harness.ts"
+import { tempDir } from "../tmp.ts"
 
 /** The sandbox module alone, its section empty: Claude's defaults and the session's directory. */
 async function setup(options: Parameters<typeof harness>[0] & { denied?: (commandId: string) => readonly string[]; section?: () => unknown } = {}) {
@@ -147,5 +151,97 @@ describe("sandbox module", () => {
   test("tells which paths it keeps unreadable", async () => {
     const h = await setup()
     expect(h.sandbox.unreadable()).toContain(`${process.env.HOME}/.claude/ide`)
+  })
+
+  test("optionally lets edits share the sandbox scope, rereading the flag and paths each time", async () => {
+    const allowed = tempDir("edit-allowed")
+    let section: unknown = { filesystem: { allowWrite: [allowed] } }
+    const h = await setup({ section: () => section })
+    const request = { sessionID: "s", action: "edit", resources: [join(allowed, "new/note.txt")] }
+    await h.request(request)
+    expect(h.prompts).toHaveLength(1)
+    section = { autoAllowEditInWritablePaths: true, filesystem: { allowWrite: [allowed] } }
+    await h.request(request)
+    await h.request({ ...request, resources: ["src/new.ts"] })
+    expect(h.prompts).toHaveLength(1)
+    section = { autoAllowEditInWritablePaths: true, filesystem: { allowWrite: [] } }
+    await h.request(request)
+    expect(h.prompts).toHaveLength(2)
+    section = { autoAllowEditInWritablePaths: false, filesystem: { allowWrite: [allowed] } }
+    await h.request(request)
+    expect(h.prompts).toHaveLength(3)
+  })
+
+  test("does not grant edits through denies, mixed targets, invalid settings or other permission actions", async () => {
+    const allowed = tempDir("edit-allowed")
+    let section: unknown = { autoAllowEditInWritablePaths: true, filesystem: { allowWrite: [allowed], denyWrite: [join(allowed, "private")] } }
+    const h = await setup({ section: () => section })
+    const request = { sessionID: "s", action: "edit", resources: [join(allowed, "new.txt")] }
+    await expect(h.request(request, "deny")).rejects.toThrow("Denied by a rule")
+    for (const resources of [[join(allowed, "private/key")], [".opencode/plugin.ts"], [".git/hooks/pre-commit"], [request.resources[0]!, "/outside/new.txt"]]) await h.request({ ...request, resources })
+    await h.request({ ...request, action: "other_tool" })
+    expect(h.prompts).toHaveLength(5)
+    for (const invalid of [undefined, { autoAllowEditInWritablePaths: "true", filesystem: { allowWrite: [allowed] } }, { autoAllowEditInWritablePaths: true, filesystem: { allowWrite: [1] } }]) {
+      section = invalid
+      await h.request(request)
+    }
+    expect(h.prompts).toHaveLength(8)
+    await h.request(request, "allow")
+    expect(h.prompts).toHaveLength(8)
+  })
+})
+
+describe("writable edit paths", () => {
+  test("checks new and existing files with directory boundaries, aliases and every patch target", () => {
+    const root = tempDir("edit-paths")
+    const allowed = join(root, "allowed")
+    mkdirSync(allowed)
+    writeFileSync(join(allowed, "existing.txt"), "test")
+    symlinkSync(allowed, join(root, "alias"))
+    const scope = { allowWrite: [allowed + "/"], denyWrite: [] }
+    expect(writableEdits([join(allowed, "existing.txt"), join(allowed, "new/deep.txt")], root, scope)).toBe(true)
+    expect(writableEdits(["alias/new.txt"], root, scope)).toBe(true)
+    expect(writableEdits([join(root, "allowed-sibling/new.txt")], root, scope)).toBe(false)
+    expect(writableEdits([join(allowed, "existing.txt"), join(root, "other.txt")], root, scope)).toBe(false)
+    for (const resources of [[], [""], ["\0"], [allowed]]) expect(writableEdits(resources, root, scope)).toBe(false)
+  })
+
+  test("follows existing symlinks and parents without granting escaping, dangling, looping or hard links", () => {
+    const root = tempDir("edit-links")
+    const allowed = join(root, "allowed")
+    const outside = join(root, "outside")
+    mkdirSync(allowed)
+    mkdirSync(join(outside, "child"), { recursive: true })
+    writeFileSync(join(outside, "file.txt"), "outside")
+    symlinkSync(outside, join(allowed, "escape"))
+    symlinkSync(join(outside, "missing"), join(allowed, "dangling"))
+    symlinkSync(join(allowed, "loop"), join(allowed, "loop"))
+    symlinkSync(join(outside, "child"), join(allowed, "parent"))
+    linkSync(join(outside, "file.txt"), join(allowed, "hardlink"))
+    const scope = { allowWrite: [allowed], denyWrite: [] }
+    for (const name of ["escape/file.txt", "escape/new/deep.txt", "dangling/new.txt", "loop/new.txt", "parent/../file.txt", "hardlink"]) {
+      expect(writableEdits([`${allowed}/${name}`], root, scope)).toBe(false)
+    }
+  })
+
+  test("uses sandbox glob semantics, recursive suffixes, deny precedence and literal metacharacters", () => {
+    const root = tempDir("edit-globs")
+    const scope = { allowWrite: [root + "/**/*.ts"], denyWrite: [root + "/**/private"] }
+    expect(writableEdits([root + "/new/file.ts"], root, scope)).toBe(true)
+    expect(writableEdits([root + "/new/file.js"], root, scope)).toBe(false)
+    expect(writableEdits([root + "/new/private/file.ts"], root, scope)).toBe(false)
+    expect(writableEdits([root + "/new/PRIVATE/file.ts"], root, scope)).toBe(false)
+    expect(writableEdits([root + "/new/deep.ts"], root, { allowWrite: [root + "/*"], denyWrite: [] })).toBe(false)
+    expect(writableEdits([root + "/new/deep.ts"], root, { allowWrite: [root + "/**"], denyWrite: [] })).toBe(true)
+    expect(writableEdits([root + "/a[1].ts"], root, scope)).toBe(true)
+    expect(writableEdits([root + "/new/deep.ts"], root, { ...scope, denyWrite: [root + "/**"] })).toBe(false)
+  })
+
+  test("preserves the sandbox runtime's built-in write protection", () => {
+    const cwd = process.cwd()
+    const scope = { allowWrite: [cwd], denyWrite: [] }
+    expect(writableEdits([cwd + "/new/.bashrc"], cwd, scope)).toBe(false)
+    expect(writableEdits([cwd + "/new/.git/hooks/script"], cwd, scope)).toBe(false)
+    expect(writableEdits([cwd + "/new/.vscode/settings.json"], cwd, scope)).toBe(false)
   })
 })

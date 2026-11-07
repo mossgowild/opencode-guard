@@ -5,6 +5,7 @@ import { type GuardOptions, sandboxShell } from "./guard.ts"
 import { type Denials, systemDenials } from "./denials.ts"
 import { autoAllowsSandboxed, sandboxConfig, sandboxSection, wrapCommand } from "./sandbox.ts"
 import { blocked, withViolations } from "./violations.ts"
+import { writableEdits } from "./paths.ts"
 
 /**
  * The sandbox module: runs OpenCode's shell commands in Claude Code's sandbox,
@@ -12,7 +13,8 @@ import { blocked, withViolations } from "./violations.ts"
  * `unsandboxed: true` and an `explanation` the call always asks, as OpenCode's
  * shell asks, then the shell tool runs the command with a pass out of the
  * sandbox. Whatever answers that request (the user, or another module's hook)
- * is not this module's concern.
+ * is not this module's concern. An optional permission shortcut lets file
+ * edits share the configured writable paths before auto review runs.
  */
 
 export interface SandboxOptions {
@@ -83,6 +85,11 @@ export async function setupSandbox(ctx: Plugin.Context, options: SandboxOptions)
       event.effect = "ask"
     } else if (event.action === "shell" && event.effect === "ask" && autoAllow()) {
       event.effect = "allow"
+    } else if (event.action === "edit" && event.effect === "ask") {
+      try {
+        const section = sandboxSection(options.section())
+        if (section.autoAllowEditInWritablePaths === true && writableEdits(event.resources, options.workspace, sandboxConfig(section, options.workspace).filesystem)) event.effect = "allow"
+      } catch { /* Unknown settings leave the request to the original permission and review flow. */ }
     }
   })
   // A shell call asking to leave the sandbox asks here, before OpenCode decodes
