@@ -27,10 +27,18 @@ describe("answers from explicitly trusted tools", () => {
 
   test("reads the tool source declaration alongside existing command patterns and rejects malformed declarations", () => {
     const section = { enabled: true, model: "p/m", policy: ["r"] }
+    const source = { tool: "openchamber_render", answerPath: "data.answer", when: { "parameters.awaitAnswer": true } }
     const config = loadAutoReview({ ...section, answerSources: ["bun ~/ask.ts *", source] })!
     expect(config.toolAnswers).toEqual([source])
     expect(config.answerSource("bun ~/ask.ts q.json")).toBe(true)
     for (const declaration of [{ tool: "*", answerPath: "data.answer" }, { tool: "render" }, { ...source, when: { x: {} } }]) expect(() => loadAutoReview({ ...section, answerSources: [declaration] })).toThrow("autoReview.answerSources")
+  })
+
+  test("reads a message source the user declares, and rejects one that names no single key", () => {
+    const section = { enabled: true, model: "p/m", policy: ["r"] }
+    const source = { message: "openchamberUiBlockAnswer" }
+    expect(loadAutoReview({ ...section, answerSources: [source] })!.messageAnswers).toEqual([source])
+    for (const declaration of [{ message: "" }, { message: "a.b" }, { message: "key", answerPath: "x" }, { message: 1 }]) expect(() => loadAutoReview({ ...section, answerSources: [declaration] })).toThrow("autoReview.answerSources")
   })
 })
 

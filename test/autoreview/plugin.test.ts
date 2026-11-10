@@ -270,6 +270,21 @@ describe("auto review module", () => {
     expect(h.storage.size).toBe(0)
   })
 
+  test("a declared interface's answer message reaches the review as the user's, and an undeclared one does not", async () => {
+    for (const [answerSources, seen] of [
+      [[{ message: "openchamberUiBlockAnswer" }], true],
+      [["bun ask.ts *"], false],
+    ] as const) {
+      const h = await setup({ section: () => ({ ...SECTION, answerSources: [...answerSources] }) })
+      h.ctx.session.context = async () => [
+        { type: "user", id: "m1", text: "这是什么，为什么不删" },
+        { type: "synthetic", id: "m2", text: "The user answered the UI block in your previous reply:\n- 要不要还是删掉这一项: 删掉这 108 KB", metadata: { openchamberUiBlockAnswer: { answer: {} } } },
+      ] as any
+      await h.request(edit())
+      expect(h.reviews[0]!.prompt.includes("删掉这 108 KB")).toBe(seen)
+    }
+  })
+
   test("memory is session-scoped and survives reload and compaction", async () => {
     const storage = new Map()
     const original = await setup({ answer: "always", storage })

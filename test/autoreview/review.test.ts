@@ -193,6 +193,7 @@ describe("loadAutoReview", () => {
       policy: "a\n\nb",
       answerSource: expect.any(Function),
       toolAnswers: [],
+      messageAnswers: [],
     })
   })
 
@@ -202,6 +203,7 @@ describe("loadAutoReview", () => {
       policy: "a",
       answerSource: expect.any(Function),
       toolAnswers: [],
+      messageAnswers: [],
     })
   })
 
@@ -277,6 +279,36 @@ describe("answers through a program that speaks for the user", () => {
 
   test("counts nothing without a declared program", () => {
     expect(transcriptEntries([{ type: "assistant", content: [shell("c1", "bun ask.ts a.json", done("yes"))] }]).filter((entry) => entry.user)).toEqual([])
+  })
+})
+
+describe("answers from a message an interface the user declared wrote", () => {
+  const answer = (metadata: unknown, text: string) => ({ type: "synthetic", text, metadata })
+  const source = [{ message: "openchamberUiBlockAnswer" }]
+  const users = (messages: unknown[], sources = source) => transcriptEntries(messages, undefined, () => false, [], sources).filter((entry) => entry.user).map((entry) => JSON.parse(entry.line).user)
+
+  test("counts a declared key's message as the user's answer, marked as such", () => {
+    const text = "The user answered the UI block in your previous reply:\n- 要不要还是删掉这一项: 删掉这 108 KB"
+    expect(users([answer({ openchamberUiBlockAnswer: { messageId: "m", block: "b", answer: { picks: [{ button: "删掉这 108 KB", value: "要不要还是删掉这一项" }], values: {}, skipped: [] } } }, text)])).toEqual([
+      `[User answered through an interface they declared to speak for them: openchamberUiBlockAnswer]:\n${text}`,
+    ])
+  })
+
+  test("counts nothing from an undeclared key, an empty message, an interrupted prompt, or one of the agent's own tool calls", () => {
+    const record = { openchamberUiBlockAnswer: { answer: {} } }
+    expect(users([answer(record, "删掉它")], [])).toEqual([])
+    expect(users([answer({ otherInterface: record.openchamberUiBlockAnswer }, "删掉它")])).toEqual([])
+    expect(users([answer(record, "   ")])).toEqual([])
+    expect(users([answer(undefined, "The previous response was interrupted. Continue from where you left off.")])).toEqual([])
+    expect(users([{ type: "assistant", content: [{ type: "text", text: "它是个索引。" }] }])).toEqual([])
+  })
+
+  test("keeps the user's whole message, cut only past about 4,000 tokens", () => {
+    const text = `Answer: ${"删".repeat(20_000)}`
+    const kept = users([answer({ openchamberUiBlockAnswer: {} }, text)])[0]!
+    expect(kept).toContain("Answer:")
+    expect(kept).toContain("tokens left out")
+    expect(Buffer.byteLength(kept)).toBeLessThan(4_000 * 4 + 2_000)
   })
 })
 

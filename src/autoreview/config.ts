@@ -16,6 +16,13 @@ export interface AutoReviewConfig {
   readonly answerSource: (command: string) => boolean
   /** Structured answers returned by tools the user explicitly trusts. */
   readonly toolAnswers: readonly ToolAnswerSource[]
+  /** Messages the user explicitly trusts to carry their answers, as an interface writes them. */
+  readonly messageAnswers: readonly MessageAnswerSource[]
+}
+
+/** A synthetic message whose metadata carries `message`: an interface wrote it when the user answered. */
+export interface MessageAnswerSource {
+  readonly message: string
 }
 
 export interface ToolAnswerSource {
@@ -35,6 +42,13 @@ function toolAnswerSource(value: unknown): value is ToolAnswerSource {
   const { tool, answerPath, when } = value as Record<string, unknown>
   const path = (value: unknown) => typeof value === "string" && /^[\w-]+(?:\.[\w-]+)*$/.test(value)
   return typeof tool === "string" && /^[\w.-]+$/.test(tool) && path(answerPath) && (when === undefined || typeof when === "object" && when !== null && !Array.isArray(when) && Object.entries(when).every(([key, value]) => path(key) && ["string", "number", "boolean"].includes(typeof value)))
+}
+
+/** A message answer source names exactly one metadata key; the message's own words carry the answer. */
+function messageAnswerSource(value: unknown): value is MessageAnswerSource {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) return false
+  const { message, ...rest } = value as Record<string, unknown>
+  return Object.keys(rest).length === 0 && typeof message === "string" && /^[\w-]+$/.test(message)
 }
 
 /** Characters that join, redirect or expand commands; a wildcard never matches them, so a matching command is that one program run alone. */
@@ -74,8 +88,8 @@ export function loadAutoReview(autoReview: unknown): AutoReviewConfig | undefine
   if (typeof model !== "string" || !/^[^/]+\/.+/.test(model)) throw new Error('autoReview.model must look like "provider/model"')
   if (variant !== undefined && (typeof variant !== "string" || variant === "")) throw new Error("autoReview.variant must be a variant name")
   if (!Array.isArray(policy) || policy.length === 0 || !policy.every((line) => typeof line === "string")) throw new Error("autoReview.policy must be a list of lines")
-  if (answerSources !== undefined && (!Array.isArray(answerSources) || !answerSources.every((source) => typeof source === "string" ? source.trim() !== "" : toolAnswerSource(source)))) {
-    throw new Error("autoReview.answerSources must be a list of command patterns or tool answer sources")
+  if (answerSources !== undefined && (!Array.isArray(answerSources) || !answerSources.every((source) => typeof source === "string" ? source.trim() !== "" : toolAnswerSource(source) || messageAnswerSource(source)))) {
+    throw new Error("autoReview.answerSources must be a list of command patterns, tool answer sources or message answer sources")
   }
   const slash = model.indexOf("/")
   return {
@@ -83,5 +97,6 @@ export function loadAutoReview(autoReview: unknown): AutoReviewConfig | undefine
     policy: policy.join("\n"),
     answerSource: commandMatcher((answerSources as unknown[] | undefined ?? []).filter((source): source is string => typeof source === "string")),
     toolAnswers: (answerSources as unknown[] | undefined ?? []).filter(toolAnswerSource),
+    messageAnswers: (answerSources as unknown[] | undefined ?? []).filter(messageAnswerSource),
   }
 }

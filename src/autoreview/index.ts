@@ -151,7 +151,7 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
         policy: config.policy,
         cwd: workspace,
         instructions: given,
-        transcript: renderTranscript(transcriptEntries(messages, event.source?.id, config.answerSource, config.toolAnswers), stats),
+        transcript: renderTranscript(transcriptEntries(messages, event.source?.id, config.answerSource, config.toolAnswers, config.messageAnswers), stats),
         action: actionLine({ action: event.action, resources: event.resources, ...(event.metadata && { metadata: event.metadata }) }),
         ...(writeScope && { writeScope }),
         processes: processes.forSession(event.sessionID),
