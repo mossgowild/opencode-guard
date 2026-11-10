@@ -1,12 +1,12 @@
 import { Plugin } from "@opencode/plugin"
 import { Plugin as EffectPlugin } from "@opencode/plugin/effect"
 import { fromPromise } from "@opencode/plugin/promise/adapter"
-import { Model } from "@opencode/schema/model"
 import { Session } from "@opencode/schema/session"
-import { Effect, Schema } from "effect"
+import { Effect } from "effect"
 import { setupAutoReview } from "./autoreview/index.ts"
 import type { AutoReviewOptions } from "./autoreview/index.ts"
 import { readConfigFile } from "./config.ts"
+import { modelRef } from "./model.ts"
 import { setupSandbox } from "./sandbox/index.ts"
 
 /**
@@ -35,7 +35,7 @@ export default EffectPlugin.define({
   effect: (host) => Effect.gen(function* () {
     const run = Effect.runPromiseWith(yield* Effect.context())
     yield* fromPromise(Plugin.define({ id: "opencode-guard", setup: (ctx) => setup(ctx, {
-      generate: (input, signal) => run(host.generate.text({ prompt: input.prompt, model: Schema.decodeUnknownSync(Model.Ref)(input.model) }), { signal }),
+      generate: (input, signal) => run(host.generate.text({ prompt: input.prompt, model: modelRef(input.model) }), { signal }),
       context: (sessionID, signal) => run(host.session.context({ sessionID: Session.ID.make(sessionID) }), { signal }),
     }) })).effect(host)
   }),
