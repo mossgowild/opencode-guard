@@ -22,7 +22,7 @@ const WORDS: Record<Language, Words> = {
   en: {
     review: "⚠ Auto review: ",
     autoApproved: "Auto-approved",
-    remember: '"Always allow" covers similar operations on these targets for the current task in this session. Each request is still reviewed.',
+    remember: 'Choosing "Always" counts this consent into auto review for the current task in this session, covering similar operations on these targets. Each request is still reviewed.',
     noReason: "did not clearly allow it, and gave no reason",
     unreadable: "its answer could not be read",
     keptLooking: (rounds) => `still looking at files after ${rounds} rounds`,
@@ -32,7 +32,7 @@ const WORDS: Record<Language, Words> = {
   zh: {
     review: "⚠ 自动审查：",
     autoApproved: "已自动放行",
-    remember: '“始终”会记住本次同意，覆盖当前会话中本任务对这些目标的同类操作；每次仍会审查。',
+    remember: '点“始终”后，本次同意计入自动审查，覆盖当前会话中本任务对这些目标的同类操作；每次仍会审查。',
     noReason: "没有明确放行，也没写理由",
     unreadable: "回答读不懂",
     keptLooking: (rounds) => `看了 ${rounds} 轮文件仍没结论`,

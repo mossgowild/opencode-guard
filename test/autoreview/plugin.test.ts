@@ -322,14 +322,14 @@ describe("auto review module", () => {
     expect(h.reviews).toHaveLength(2)
   })
 
-  test("keeps the native button label short and protects previously saved markers", async () => {
-    expect(rememberPattern("zh")).toBe("允许")
-    expect(rememberPattern("en")).toBe("Allow")
+  test("names the saved marker after what it does and protects every marker the native button has ever saved", async () => {
+    expect(rememberPattern("zh")).toBe("计入自动审查")
+    expect(rememberPattern("en")).toBe("Auto review")
     const h = await setup({ section: () => undefined })
-    for (const resource of ["本任务自动同意", "Auto approve task", "自动同意", "Auto approve", "自动审查", "Auto review", "同意", "Allow", "[审查记忆：当前会话]", "[review memory: current session]"]) {
+    for (const resource of ["本任务自动同意", "Auto approve task", "自动同意", "Auto approve", "自动审查", "Auto review", "同意", "Allow", "允许", "计入自动审查", "[审查记忆：当前会话]", "[review memory: current session]"]) {
       await h.request({ ...edit(), resources: [resource] }, "allow")
     }
-    expect(h.prompts).toHaveLength(10)
+    expect(h.prompts).toHaveLength(12)
     expect(h.reviews).toHaveLength(0)
   })
 
