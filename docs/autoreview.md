@@ -1,6 +1,6 @@
 # 自动审查模块
 
-一句话：自动审查开着时，OpenCode 判为“问”的请求（沙箱模块出沙箱的请求也算），这个模块都先接住：先让一个模型按你的规则审，模型说可以就放行；审不过，就由模块自己发一张卡片问你。点“始终：auto review consent”后，这次决定进入当前会话之后的审查上下文，每次仍由模型判断是否适用；新会话不引用。模型只能放行，不替你拒绝。自动审查关着时，OpenCode 照原样问你。代码在 `src/autoreview/`，不 import 沙箱模块（`docs/sandbox.md`）。
+一句话：自动审查开着时，OpenCode 判为“问”的请求（沙箱模块出沙箱的请求也算），这个模块都先接住：先让一个模型按你的规则审，模型说可以就放行；审不过，就由模块自己发一张卡片问你。点“始终：auto review consent”后，这次决定进入当前会话之后的审查上下文，每次仍由模型判断是否适用；新会话不引用。模型只能放行，不替你拒绝。自动审查关着时，OpenCode 照原样问你。宿主是 T3 Code 时，只有线程处在 T3 的 Auto 档才这样接管：其他档位把请求留给 T3 自己的卡片，档位读不到时也留给 T3。代码在 `src/autoreview/`，不 import 沙箱模块（`docs/sandbox.md`）。
 
 ## 架构与逻辑
 
@@ -13,7 +13,7 @@
 
 ### 组成
 
-一句话：OpenCode 先按 `opencode.json` 判要不要问（出沙箱的命令由沙箱模块定为问）；判为问、自动审查又开着的，才由这个模块接手。图里圆角框是 OpenCode 或你做的事，方框是插件里的文件，圆柱是插件读的配置和调的模型，箭头上的序号是先后。
+一句话：OpenCode 先按 `opencode.json` 判要不要问（出沙箱的命令由沙箱模块定为问）；判为问、自动审查又开着的，才由这个模块接手（T3 里还要线程在 Auto 档）。图里圆角框是 OpenCode、T3 或你做的事，方框是插件里的文件，菱形是插件要判的分支，圆柱是插件读的配置和调的模型，箭头上的序号是先后。
 
 ```mermaid
 flowchart TD
@@ -24,7 +24,11 @@ flowchart TD
   CFG[(opencode-guard.json<br/>autoReview 段，每次重读)] --> C
   IDX --> C[config.ts<br/>自动审查开着吗]
   C -->|关着：不插手| OC([OpenCode 原样弹卡片])
-  C -->|开着| RV[review.ts<br/>拼提示词：你的规则、<br/>AGENTS.md、会话记录、<br/>要判的动作]
+  C -->|开着| H{宿主是 T3 吗<br/>（查到 t3-code-* 服务）}
+  H -->|不是| RV
+  H -->|是| HM{线程在 T3 的<br/>Auto 档吗<br/>（t3.ts 读状态库）}
+  HM -->|不是，或读不到| TC([T3 原样弹卡片])
+  HM -->|是| RV[review.ts<br/>拼提示词：你的规则、<br/>AGENTS.md、会话记录、<br/>要判的动作]
   MEM[(插件存储<br/>当前会话的始终允许回执)] --> RV
   RV -->|② generate.text| M[(审查模型<br/>autoReview.model)]
   M -->|要先看文件| LK[look.ts<br/>替它读文件、列目录，<br/>不读沙箱不让读的路径]
@@ -40,6 +44,16 @@ flowchart TD
   U -->|附了话再拒绝| R2([不跑，话交回代理])
   U -->|直接拒绝| R3([不跑，代理这一步停下])
 ```
+
+### T3 Code 里只在 Auto 档接管
+
+一句话：T3 的 Auto 对 OpenCode 本来没有效果——T3 给 Auto 与 Supervised 写的是同一套“问”规则；所以只有线程在 Auto 档时，本模块才接管，替 T3 实现 Auto。其他档位（Supervised、Auto-accept edits、Full access）把本来要问的请求留给 T3 自己的卡片，跟自动审查关着时一样。
+
+- **为什么只在 Auto 档**：T3 把线程的档位翻成 OpenCode 的会话许可规则，可 OpenCode 只有放行、询问、拒绝三种规则，没有分类器式的自动放行。没有本模块，T3 的 Auto 对 OpenCode 线程没有任何作用；有了本模块，Auto 才等于“先让模型按你的规则审”。若在其他档位也接管，Supervised 就变成了 Auto，你选的档位失去意义；Full access 的请求本来就不到钩子，也无从接管。
+- **认宿主**：同“代发卡片”一条，会话里有 `t3-code-<线程>` 这个 MCP 服务就是 T3；插件按会话查一次，查失败不留结果。T3 连外部 OpenCode 服务时它不加这个服务，认不出宿主，也就不按档位拦，照别处的做法审查。
+- **认档位**：T3 把线程记在自己的状态库里，默认 `~/.t3/userdata/statev2.sqlite`（`T3CODE_HOME` 指到别处的，是 `$T3CODE_HOME/userdata`；只给了 `T3CODE_CLI_PATH`、且它在 `<base>/bin/` 下的，是 `<base>/userdata`；文件名是 T3 服务端写死的常量）。按 OpenCode 会话号在 `orchestration_v2_projection_provider_threads` 的 `payload_json.nativeThreadRef.nativeId` 里找到线程，同一会话有多行时取 `updated_at` 最新的；再读 `orchestration_v2_projection_threads.runtime_mode`。子代理的线程跟着父线程走：T3 在子线程里存的是创建时的档位快照，你选的档位在会话根上，所以顺着 `lineage.parentThreadId` 找到根；fork 是自己的一场会话，用自己的档位。每个请求读一次，切档立刻对下一个请求生效；只读打开、约 1 毫秒。
+- **读不到就不接管**：库不在、运行时没有 `bun:sqlite`、表结构变了、会话或线程找不到，都算读不到。这时不审查，把请求留给 T3，并在审查日志里为每个会话记一行 `type: "skip"`，`reason` 写明为什么（同一次运行只记一行）。宁可少接管，不把 Supervised 误当成 Auto。
+- **自动审查关着时**：连宿主都不查，OpenCode 照原样问，跟别的宿主一样。
 
 ### 代发卡片
 
@@ -89,7 +103,7 @@ flowchart TD
 | 60 秒内没答完 | `Auto review: 60 秒内没给出结论` |
 | 调用报错（含取会话记录出错） | `Auto review: 调用出错（<报错，截短>）` |
 
-- **审查日志**：在 `$XDG_STATE_HOME/opencode-guard/reviews.jsonl`（默认 `~/.local/state/…`）追加 JSON，`schemaVersion: 2`。`type: "review"` 保存审查结果，`type: "permission"` 保存转交卡片后的最终答复、时间与附言，通过 `reviewID` 关联。统计审查只数 `review`，旧行没有 `type` 时照旧算审查。审查行包含会话与调用编号、目录、代码指纹、OpenCode 版本、规则与指令及范围指纹、各阶段耗时、实际调用次数、各轮提示词长度和状态、读取目标及耗时、格式纠正次数和截断数量。超时与出错也保留已发起的轮次和最后答复。不保存整份提示词，资源、路径及模型原话仍可能带命令中的敏感信息。写日志失败不影响审查。
+- **审查日志**：在 `$XDG_STATE_HOME/opencode-guard/reviews.jsonl`（默认 `~/.local/state/…`）追加 JSON，`schemaVersion: 2`。`type: "review"` 保存审查结果，`type: "permission"` 保存转交卡片后的最终答复、时间与附言，通过 `reviewID` 关联，`type: "skip"` 记下 T3 里读不到档位、因此没接管的会话与原因（见“T3 Code 里只在 Auto 档接管”）。统计审查只数 `review`，旧行没有 `type` 时照旧算审查。审查行包含会话与调用编号、目录、代码指纹、OpenCode 版本、规则与指令及范围指纹、各阶段耗时、实际调用次数、各轮提示词长度和状态、读取目标及耗时、格式纠正次数和截断数量。超时与出错也保留已发起的轮次和最后答复。不保存整份提示词，资源、路径及模型原话仍可能带命令中的敏感信息。写日志失败不影响审查。
 
 ### 跟沙箱模块怎么接
 
@@ -144,10 +158,16 @@ EOF
 - 每次审查至少多一次模型调用；看文件或进程时最多再问三次，格式异常最多再纠正一次，都在同一个时限里。自动放行率不能代替准确率；机械回归检查也不能证明所有规则判断正确。
 - 进程归属只对登记过且仍在运行的 shell 与能核实的后代成立。插件重载前启动的进程、已脱离祖先的后台程序或无法读取的系统状态仍算未核实，不凭代理转述推定。
 - 普通会话消息中的同意在压缩后可能读不到；通过“始终允许”记录的会话授权单独保存，不受这一限制。
-- T3 Code 的兼容靠 `t3-code-*` 这个 MCP 服务名认出宿主；T3 改名或连外部 OpenCode 服务时认不出，卡片回到只有命令/路径的样子。
+- T3 Code 的兼容靠 `t3-code-*` 这个 MCP 服务名认出宿主；T3 改名或连外部 OpenCode 服务时认不出，卡片回到只有命令/路径的样子，Auto 档的限制也不生效（照别处的做法审查）。
+- T3 的状态库是 T3 的内部结构（固定文件名 `statev2.sqlite`、两张表的字段、`payload_json` 里的键）；T3 改了就读不到，本模块在 T3 里于是不再接管，每个会话只留一行 `skip` 日志等更新。读档位只在 Bun 运行时做得了（`bun:sqlite`），OpenCode 2 本身是 Bun 应用。
 - 答案靠不住的地方：代理能自己起一个声明过的程序再替你提交（比如用 curl 交提问页），或调 OpenCode 的接口写一条带声明键的 `synthetic` 消息，伪造一份你的答复；这跟它拿 `OPENCODE_SERVER_PASSWORD` 调 API 替你答 `question` 工具同属故意作弊，模块防不了。声明的键越少越具体越好。
 
 ## 验证依据
+
+### T3 里只在 Auto 档接管
+
+- 2026-11-13 用户原话：“我想让这个插件的自动模式在t3环境下开启自动模式的时候才生效”。T3 给 Auto 与 Supervised 写同一套“问”规则，OpenCode 没有分类器式的自动放行，所以 Auto 对 OpenCode 的效果由本模块提供；其他档位把请求留给 T3。用户确认：读 T3 的状态库，不用 `t3` 命令；档位读不到时不审查、留给 T3，每个会话记一行日志。
+- 验证：`bun test` 145 项通过、1 项跳过，`bunx tsc --noEmit` 通过。测试覆盖：Auto 档审查；`approval-required`、`auto-accept-edits`、`full-access` 三档不审查、卡片不带审查行；档位读不到时两次请求都不审查，`skip` 日志只有一行；T3 之外不读档位；自动审查关着时不读档位。`t3.test.ts` 用临时构造的状态库核对目录推导、会话到线程、子代理跟父、fork 用自己的档位、同一会话多行取最新、库或线程缺失与表结构损坏。本机真实状态库核对了 OpenCode 会话到线程的对应、重复的两行指向同一线程，并在 T3 服务端代码里确认文件名 `statev2.sqlite` 是写死的常量。真实 T3 窗口里切档位后的行为留给用户验收。
 
 ### 授权提示只留理由与审查意见
 
