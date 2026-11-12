@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { join } from "node:path"
-import * as i18n from "../src/autoreview/i18n.ts"
+import { rememberPattern } from "../src/autoreview/memory.ts"
 import * as config from "../src/config.ts"
 import { setup } from "../src/index.ts"
 import { harness } from "./harness.ts"
@@ -17,7 +17,6 @@ beforeEach(() => {
   sandbox = {}
   restore.push(
     spyOn(config, "readConfigFile").mockImplementation(() => ({ sandbox, ...(autoReview !== undefined && { autoReview }) })),
-    spyOn(i18n, "detectLanguage").mockImplementation(() => "en"),
   )
 })
 afterEach(() => {
@@ -65,7 +64,7 @@ describe("the two modules wired together", () => {
       await h.request(request)
       expect(h.reviews).toHaveLength(0)
       expect(h.prompts).toHaveLength(0)
-      for (const resources of [[request.resources[0]!, "/outside/file.ts"], [".opencode/plugin.ts"], ["Allow"]]) await h.request({ ...request, resources })
+      for (const resources of [[request.resources[0]!, "/outside/file.ts"], [".opencode/plugin.ts"], [rememberPattern()]]) await h.request({ ...request, resources })
       expect(h.reviews).toHaveLength(3)
       expect(h.prompts).toHaveLength(3)
       autoReview = undefined
@@ -74,12 +73,12 @@ describe("the two modules wired together", () => {
     } finally { stop() }
   })
 
-  test("one it does not, the user answers on one prompt with the explanation, reason and session memory", async () => {
+  test("one it does not, the user answers on one prompt with the agent's explanation and the review's reason", async () => {
     const h = harness({ reply: async () => "<block>yes</block><reason>writes the desktop</reason>" })
     await plugin.setup(h.ctx as never)
     expect((await h.shell("echo hi")).content).toBe("hi")
     expect(h.prompts).toHaveLength(1)
-    expect(h.prompts[0]).toMatchObject({ request: { action: "shell", resources: ["echo hi"] }, message: `Say hi; read-only.\n⚠ Auto review: writes the desktop\n${i18n.words("en").remember}`, alwaysAllow: true })
+    expect(h.prompts[0]).toMatchObject({ request: { action: "shell", resources: ["echo hi"] }, message: `Say hi; read-only.\nAuto review: writes the desktop`, alwaysAllow: true })
     expect(h.ran).toEqual(["echo hi"])
   })
 

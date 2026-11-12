@@ -36,7 +36,7 @@ export const toolError = (message: string) => Object.assign(new Error(message), 
 /** What OpenCode's permission check rejects with when the user declines without a word: it ends the agent's step. */
 export const declined = () => Object.assign(new Error(""), { _tag: "Permission.DeclinedError" })
 
-export function harness(options: { reply?: () => Promise<string>; answer?: Answer | ((request: Request) => Promise<Answer>); effect?: (request: Request) => string; shellEffect?: string; storage?: Map<string, any> } = {}) {
+export function harness(options: { reply?: () => Promise<string>; answer?: Answer | ((request: Request) => Promise<Answer>); effect?: (request: Request) => string; shellEffect?: string; storage?: Map<string, any>; mcpServers?: readonly string[] } = {}) {
   const workspace = tempDir("plugin")
   const handlers: Record<string, Hook[]> = {}
   const hooks: string[] = []
@@ -111,6 +111,12 @@ export function harness(options: { reply?: () => Promise<string>; answer?: Answe
         const entries = all.slice(0, limit).map(([key, value]) => ({ key, value }))
         return { entries, ...(all.length > limit && { next: entries.at(-1)!.key }) }
       },
+    },
+    mcp: {
+      list: async () => ({
+        location: { directory: workspace },
+        data: (options.mcpServers ?? []).map((name) => ({ name, status: { status: "connected" } })),
+      }),
     },
     shell: { hook: hook("shell") },
     permission: { hook: hook("permission"), assert: (input: Request) => request(input) },

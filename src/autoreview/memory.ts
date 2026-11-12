@@ -1,22 +1,16 @@
 import type { Plugin } from "@opencode/plugin"
-import type { Language } from "./i18n.ts"
 
-/** Native clients require a save pattern to offer "always". These reserved,
- * literal resources represent review memory, never a tool's real resources.
- * Even an actual request for one must still ask (see the evaluate hook).
+/**
+ * Native clients require a save pattern to offer "always". The client shows it
+ * after its own "always" label, whose language the plugin cannot see, so the
+ * marker is fixed English like the card's `Auto review:` line. This reserved,
+ * literal resource represents review memory, never a tool's real resources.
+ * Even an actual request for it must still ask (see the evaluate hook).
  */
-const PATTERNS: Record<Language, string> = {
-  en: "Auto review",
-  zh: "计入自动审查",
-}
+const PATTERN = "auto review consent"
 
-/** Markers earlier versions handed to the native clients; a request naming one
- * of them is still about review memory, not a real resource.
- */
-const EARLIER = ["Allow", "允许", "Auto approve task", "本任务自动同意", "Auto approve", "自动同意", "自动审查", "同意", "[review memory: current session]", "[审查记忆：当前会话]"]
-
-export const rememberPattern = (language: Language): string => PATTERNS[language]
-export const isRememberPattern = (resource: string): boolean => [...Object.values(PATTERNS), ...EARLIER].includes(resource)
+export const rememberPattern = (): string => PATTERN
+export const isRememberPattern = (resource: string): boolean => resource === PATTERN
 export const memoryPrefix = (sessionID: string): string => `autoReview:always:${sessionID}:`
 
 /** Each receipt has its own key, so concurrent answers cannot overwrite one another. */

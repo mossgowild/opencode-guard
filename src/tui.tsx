@@ -39,10 +39,7 @@ export default Plugin.define({
               flexDirection="row"
               gap={1}
             >
-              <text fg={theme.text.feedback.warning.base} flexShrink={0}>
-                ⚠
-              </text>
-              <text fg={theme.text.base}>{explanation.replace(/^⚠\s*/, "")}</text>
+              <text fg={theme.text.base}>{explanation}</text>
             </box>
           )}
         </For>

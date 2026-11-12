@@ -1,8 +1,7 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import { afterEach, describe, expect, spyOn, test } from "bun:test"
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { setupAutoReview, withFirstLine } from "../../src/autoreview/index.ts"
-import * as i18n from "../../src/autoreview/i18n.ts"
 import { reviewLogPath } from "../../src/autoreview/log.ts"
 import { rememberPattern, memoryPrefix } from "../../src/autoreview/memory.ts"
 import * as review from "../../src/autoreview/review.ts"
@@ -10,12 +9,7 @@ import { type Evaluation, harness, type Request } from "../harness.ts"
 
 const SECTION = { enabled: true, model: "p/m", policy: ["Allow read-only actions."] }
 
-let language: i18n.Language = "en"
 const restore: { mockRestore: () => void }[] = []
-beforeEach(() => {
-  language = "en"
-  restore.push(spyOn(i18n, "detectLanguage").mockImplementation(() => language))
-})
 afterEach(() => {
   for (const spy of restore.splice(0)) spy.mockRestore()
 })
@@ -92,11 +86,26 @@ describe("auto review module", () => {
     expect(h.prompts).toHaveLength(1)
     const [prompt] = h.prompts
     expect(prompt!.alwaysAllow).toBe(true)
-    expect(prompt!.message).toBe(`From the agent.\n⚠ Auto review: writes the desktop\n${i18n.words("en").remember}`)
+    expect(prompt!.message).toBe(`From the agent.\nAuto review: writes the desktop`)
     const { save: _, ...rest } = edit()
-    expect(prompt!.request).toEqual({ ...rest, save: [rememberPattern("en")], metadata: { ...rest.metadata, "opencode-guard.stand-in": expect.any(String) } })
+    expect(prompt!.request).toEqual({ ...rest, save: [rememberPattern()], metadata: { ...rest.metadata, "opencode-guard.stand-in": expect.any(String) } })
     // Its own prompt is not reviewed again.
     expect(h.reviews).toHaveLength(1)
+  })
+
+  test("puts its message under the detail for T3 Code's approval card, keeping the real targets for the receipt", async () => {
+    const h = await setup({ answer: "always", reply: async () => "<block>yes</block><reason>writes the desktop</reason>", mcpServers: ["t3-code-thread"] })
+    await h.run("permission.evaluate", { ...edit(), effect: "ask", message: "From the agent." })
+    expect(h.prompts[0]!.request.resources).toEqual([...edit().resources, "From the agent.\nAuto review: writes the desktop"])
+    expect(h.prompts[0]!.message).toBe("From the agent.\nAuto review: writes the desktop")
+    expect(structuredClone([...h.storage.values()])).toMatchObject([{ resources: edit().resources }])
+    expect(h.reviews).toHaveLength(1)
+  })
+
+  test("keeps the action on a T3 card when the request has no resources", async () => {
+    const h = await setup({ reply: async () => "<block>yes</block><reason>writes the desktop</reason>", mcpServers: ["t3-code-thread"] })
+    await h.run("permission.evaluate", { ...edit(), resources: [], effect: "ask", message: "From the agent." })
+    expect(h.prompts[0]!.request.resources).toEqual(["edit", "From the agent.\nAuto review: writes the desktop"])
   })
 
   test("the user declining its prompt with a word denies the request, and what they said goes back to the agent", async () => {
@@ -127,7 +136,7 @@ describe("auto review module", () => {
       await h.run("permission.evaluate", { ...edit(), effect: "ask", message: "From the agent." })
       expect(h.prompts).toHaveLength(1)
       expect(h.prompts[0]!.alwaysAllow).toBe(true)
-      expect(h.prompts[0]!.message).toBe(`From the agent.\n⚠ Auto review: ${line}\n${i18n.words("en").remember}`)
+      expect(h.prompts[0]!.message).toBe(`From the agent.\nAuto review: ${line}`)
     }
   })
 
@@ -136,7 +145,7 @@ describe("auto review module", () => {
     restore.push(spyOn(review, "withTimeout").mockImplementation((run, ms) => ms === review.REVIEW_TIMEOUT_MS ? Promise.resolve(undefined) : timeout(run, ms)))
     const h = await setup()
     await h.request(edit())
-    expect(h.prompts[0]!.message).toBe(`⚠ Auto review: no verdict within 60 seconds\n${i18n.words("en").remember}`)
+    expect(h.prompts[0]!.message).toBe(`Auto review: no verdict within 60 seconds`)
   })
 
   test("logs every review: what it reviewed, with which model, how long it took and how it ended", async () => {
@@ -202,11 +211,11 @@ describe("auto review module", () => {
     expect(h.reviews[1]!.prompt).toContain('<result read="secret/key">\nNot read: this path is kept unreadable.\n</result>')
   })
 
-  test("says it in the environment's language", async () => {
-    language = "zh"
+  test("keeps the review line English and the reason in the chat's language", async () => {
     const h = await setup({ reply: async () => "<block>yes</block><reason>写桌面</reason>" })
     await h.request(edit())
-    expect(h.prompts[0]!.message).toBe(`⚠ 自动审查：写桌面\n${i18n.words("zh").remember}`)
+    expect(h.prompts[0]!.message).toBe(`Auto review: 写桌面`)
+    expect(h.prompts[0]!.request.save).toEqual([rememberPattern()])
   })
 
   test("an unrecognized stand-in marker cannot skip review", async () => {
@@ -249,7 +258,7 @@ describe("auto review module", () => {
     const h = await setup({ answer: "always" })
     await h.run("permission.evaluate", { ...edit(), effect: "ask", message: "Change this file." })
     expect(structuredClone([...h.storage.values()])).toMatchObject([{ action: "edit", resources: edit().resources, details: expect.stringContaining("+a"), message: expect.stringContaining("Change this file.") }])
-    expect([...h.saved.get("edit")!]).toEqual([rememberPattern("en")])
+    expect([...h.saved.get("edit")!]).toEqual([rememberPattern()])
     await h.request(edit("c2"))
     expect(h.reviews).toHaveLength(2)
     expect(h.prompts).toHaveLength(2)
@@ -316,20 +325,17 @@ describe("auto review module", () => {
     await h.request(edit())
     for (const on of [true, false]) {
       enabled = on
-      await h.request({ ...edit(), resources: [rememberPattern("en")], save: undefined })
+      await h.request({ ...edit(), resources: [rememberPattern()], save: undefined })
       expect(h.prompts).toHaveLength(on ? 2 : 3)
     }
     expect(h.reviews).toHaveLength(2)
   })
 
-  test("names the saved marker after what it does and protects every marker the native button has ever saved", async () => {
-    expect(rememberPattern("zh")).toBe("计入自动审查")
-    expect(rememberPattern("en")).toBe("Auto review")
+  test("saves one English marker; a request naming it still asks", async () => {
+    expect(rememberPattern()).toBe("auto review consent")
     const h = await setup({ section: () => undefined })
-    for (const resource of ["本任务自动同意", "Auto approve task", "自动同意", "Auto approve", "自动审查", "Auto review", "同意", "Allow", "允许", "计入自动审查", "[审查记忆：当前会话]", "[review memory: current session]"]) {
-      await h.request({ ...edit(), resources: [resource] }, "allow")
-    }
-    expect(h.prompts).toHaveLength(12)
+    await h.request({ ...edit(), resources: [rememberPattern()] }, "allow")
+    expect(h.prompts).toHaveLength(1)
     expect(h.reviews).toHaveLength(0)
   })
 

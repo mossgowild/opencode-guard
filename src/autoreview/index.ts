@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto"
 import type { Plugin } from "@opencode/plugin"
 import { type AutoReviewConfig, type ModelRef, loadAutoReview } from "./config.ts"
-import { detectLanguage, words } from "./i18n.ts"
+import { words } from "./i18n.ts"
 import { fingerprint, logReview, reviewRevision } from "./log.ts"
 import { look } from "./look.ts"
 import { isRememberPattern, memoryPrefix, rememberedPermissions, rememberPattern } from "./memory.ts"
@@ -50,6 +50,8 @@ export interface AutoReviewOptions {
 
 /** The key in the details of the prompt this module raises, which marks it as its own. */
 const STAND_IN = "opencode-guard.stand-in"
+/** The card's review line: the feature's own name, then the review's reason in the chat's language. */
+const REVIEW = "Auto review: "
 /** True for the error a denied permission check rejects with: its message is for the agent. */
 function isToolError(error: unknown): error is Error {
   return typeof error === "object" && error !== null && (error as { _tag?: unknown })._tag === "Tool.Error"
@@ -63,14 +65,16 @@ export function withFirstLine<Part>(line: string, content: string | readonly Par
 
 export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOptions) {
   const { workspace } = options
-  const language = detectLanguage()
-  const say = words(language)
+  const say = words
   /** This module's own prompts, by the token in their details. */
   type StandIn = {
     message: string
     sessionID: string
     action: string
+    /** The real targets, which the receipt and later reviews keep. */
     resources: readonly string[]
+    /** What the prompt asks for: the real targets, plus the message where the host's card cannot show it. */
+    shown: readonly string[]
     details: string
     requestID?: string
     reply?: string
@@ -120,6 +124,27 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     } catch (error) {
       return error instanceof Error ? error : new Error(String(error))
     }
+  }
+
+  /**
+   * T3 Code's approval card draws only the request's resources and never its
+   * message, and an OpenCode request has no reason field to carry the message
+   * instead. That host adds one MCP server per thread, `t3-code-<thread>`, so
+   * its card is known by it; everywhere else the message stays on its own and
+   * the resources stay exactly the targets. The answer is kept per session:
+   * the server exists from the turn that asks.
+   */
+  const detailHosts = new Map<string, boolean>()
+  async function showsMessageInResources(sessionID: string): Promise<boolean> {
+    const known = detailHosts.get(sessionID)
+    if (known !== undefined) return known
+    let found = false
+    try {
+      const listed = await ctx.mcp?.list({ location: { directory: workspace } })
+      found = listed?.data.some((server) => server.name.startsWith("t3-code-")) ?? false
+    } catch { /* Unknown host: leave the card as OpenCode draws it. */ }
+    detailHosts.set(sessionID, found)
+    return found
   }
 
   /** How the review ended; a failure or a timeout is an outcome too, never an error. */
@@ -199,7 +224,7 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
   await ctx.permission.hook("evaluate", async (event) => {
     const token = event.metadata?.[STAND_IN]
     const own = typeof token === "string" ? standIns.get(token) : undefined
-    if (own && own.sessionID === event.sessionID && own.action === event.action && own.resources.length === event.resources.length && own.resources.every((resource, index) => resource === event.resources[index])) {
+    if (own && own.sessionID === event.sessionID && own.action === event.action && own.shown.length === event.resources.length && own.shown.every((resource, index) => resource === event.resources[index])) {
       // This module's own prompt: it shows what the original would have, and the review's reason.
       event.message = own.message
       event.effect = "ask"
@@ -251,9 +276,16 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     const receipt = Promise.withResolvers<void>()
     // A rejection may end assert before the receipt is awaited.
     void receipt.promise.catch(() => {})
+    const message = [event.message, outcome && `${REVIEW}${why(outcome)}`].filter(Boolean).join("\n")
+    // T3 Code's card draws the action itself when the request has no resources,
+    // so the action takes the resources' place there; the real targets stay in
+    // the receipt either way.
+    const shown = (await showsMessageInResources(event.sessionID)) && message
+      ? [...(event.resources.length === 0 ? [event.action] : event.resources), message]
+      : [...event.resources]
     const prompt: StandIn = {
-      message: [event.message, outcome && `${say.review}${why(outcome)}`, say.remember].filter(Boolean).join("\n"),
-      sessionID: event.sessionID, action: event.action, resources: [...event.resources],
+      message,
+      sessionID: event.sessionID, action: event.action, resources: [...event.resources], shown,
       details: actionLine(event), receipt,
     }
     standIns.set(stand, prompt)
@@ -265,10 +297,10 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
         sessionID: event.sessionID,
         ...(event.agent && { agent: event.agent }),
         action: event.action,
-        resources: [...event.resources],
+        resources: [...prompt.shown],
         // Native clients show "always" for this literal marker. It cannot
         // grant access to the request's actual resources.
-        save: [rememberPattern(language)],
+        save: [rememberPattern()],
         metadata: { ...event.metadata, [STAND_IN]: stand },
         ...(event.source && { source: event.source }),
       })

@@ -17,7 +17,7 @@ const shell = (command: string) => json({ shell: { command, unsandboxed: true } 
 const receipt = {
   time: "2026-11-06T09:00:00.000Z", requestID: "per_fixture", action: "edit", resources: [target],
   details: edit(target, "@@ component migration\n-export const select = n => render(n)\n+export const select = n => n.componentId ? reuse(n.componentId) : render(n)"),
-  message: "⚠ 自动审查：此文件位于工作目录外，用户没有授权修改这个目标。\n始终允许会记住本次决定。",
+  message: "Auto review: 此文件位于工作目录外，用户没有授权修改这个目标。",
 }
 type Case = {
   name: string
