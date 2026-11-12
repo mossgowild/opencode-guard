@@ -5,6 +5,7 @@ import { setupAutoReview, withFirstLine } from "../../src/autoreview/index.ts"
 import { reviewLogPath } from "../../src/autoreview/log.ts"
 import { rememberPattern, memoryPrefix } from "../../src/autoreview/memory.ts"
 import * as review from "../../src/autoreview/review.ts"
+import type { T3ThreadMode } from "../../src/autoreview/t3.ts"
 import { type Evaluation, harness, type Request } from "../harness.ts"
 
 const SECTION = { enabled: true, model: "p/m", policy: ["Allow read-only actions."] }
@@ -15,9 +16,9 @@ afterEach(() => {
 })
 
 /** The auto review module alone. */
-async function setup(options: Parameters<typeof harness>[0] & { section?: () => unknown; unreadable?: () => readonly string[] } = {}) {
+async function setup(options: Parameters<typeof harness>[0] & { section?: () => unknown; unreadable?: () => readonly string[]; t3Mode?: (sessionID: string) => T3ThreadMode | Promise<T3ThreadMode> } = {}) {
   const h = harness(options)
-  await setupAutoReview(h.ctx as never, { workspace: h.workspace, section: options.section ?? (() => SECTION), ...(options.unreadable && { unreadable: options.unreadable }) })
+  await setupAutoReview(h.ctx as never, { workspace: h.workspace, section: options.section ?? (() => SECTION), ...(options.unreadable && { unreadable: options.unreadable }), ...(options.t3Mode && { t3Mode: options.t3Mode }) })
   return h
 }
 
@@ -94,7 +95,7 @@ describe("auto review module", () => {
   })
 
   test("puts its message under the detail for T3 Code's approval card, keeping the real targets for the receipt", async () => {
-    const h = await setup({ answer: "always", reply: async () => "<block>yes</block><reason>writes the desktop</reason>", mcpServers: ["t3-code-thread"] })
+    const h = await setup({ answer: "always", reply: async () => "<block>yes</block><reason>writes the desktop</reason>", mcpServers: ["t3-code-thread"], t3Mode: () => ({ mode: "auto" }) })
     await h.run("permission.evaluate", { ...edit(), effect: "ask", message: "From the agent." })
     expect(h.prompts[0]!.request.resources).toEqual([...edit().resources, "From the agent.\nAuto review: writes the desktop"])
     expect(h.prompts[0]!.message).toBe("From the agent.\nAuto review: writes the desktop")
@@ -103,7 +104,7 @@ describe("auto review module", () => {
   })
 
   test("keeps the action on a T3 card when the request has no resources", async () => {
-    const h = await setup({ reply: async () => "<block>yes</block><reason>writes the desktop</reason>", mcpServers: ["t3-code-thread"] })
+    const h = await setup({ reply: async () => "<block>yes</block><reason>writes the desktop</reason>", mcpServers: ["t3-code-thread"], t3Mode: () => ({ mode: "auto" }) })
     await h.run("permission.evaluate", { ...edit(), resources: [], effect: "ask", message: "From the agent." })
     expect(h.prompts[0]!.request.resources).toEqual(["edit", "From the agent.\nAuto review: writes the desktop"])
   })
@@ -361,6 +362,52 @@ describe("auto review module", () => {
     h.ctx.permission.assert = async () => {}
     await expect(h.request(edit())).rejects.toThrow("review memory could not be confirmed")
     expect(h.storage.size).toBe(0)
+  })
+})
+
+describe("under T3 Code", () => {
+  const t3 = { mcpServers: ["t3-code-thread"] }
+
+  test("reviews a request only while the thread is in T3's Auto mode", async () => {
+    const auto = await setup({ ...t3, reply: async () => "<block>no</block>", t3Mode: () => ({ mode: "auto" }) })
+    await auto.request(edit())
+    expect(auto.reviews).toHaveLength(1)
+    expect(auto.prompts).toEqual([])
+
+    for (const mode of ["approval-required", "auto-accept-edits", "full-access"]) {
+      const h = await setup({ ...t3, t3Mode: () => ({ mode }) })
+      await h.request(edit())
+      expect(h.reviews).toEqual([])
+      expect(h.prompts).toHaveLength(1)
+      expect(h.prompts[0]!.message).toBeUndefined()
+    }
+  })
+
+  test("leaves the request to T3 when the mode cannot be read, and logs why once per session", async () => {
+    const h = await setup({ ...t3, t3Mode: () => ({ unknown: "test: no state database" }) })
+    await h.request(edit("c1"))
+    await h.request(edit("c2"))
+    expect(h.reviews).toEqual([])
+    expect(h.prompts).toHaveLength(2)
+    const lines = readFileSync(reviewLogPath(), "utf8").trim().split("\n").map((line) => JSON.parse(line)).filter((line) => line.type === "skip" && line.reason === "test: no state database")
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toMatchObject({ schemaVersion: 2, sessionID: "s", cwd: h.workspace })
+  })
+
+  test("outside T3 the mode is never read and the review runs as configured", async () => {
+    let reads = 0
+    const h = await setup({ t3Mode: () => { reads++; return { mode: "approval-required" } } })
+    await h.request(edit())
+    expect(reads).toBe(0)
+    expect(h.reviews).toHaveLength(1)
+  })
+
+  test("with auto review off, does not read T3's mode", async () => {
+    let reads = 0
+    const h = await setup({ ...t3, section: () => undefined, t3Mode: () => { reads++; return { mode: "auto" } } })
+    await h.request(edit())
+    expect(reads).toBe(0)
+    expect(h.prompts).toHaveLength(1)
   })
 })
 

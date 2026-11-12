@@ -6,6 +6,7 @@ import { fingerprint, logReview, reviewRevision } from "./log.ts"
 import { look } from "./look.ts"
 import { isRememberPattern, memoryPrefix, rememberedPermissions, rememberPattern } from "./memory.ts"
 import { Processes } from "./processes.ts"
+import { type T3ThreadMode, t3ThreadMode } from "./t3.ts"
 import {
   actionLine,
   instructions,
@@ -31,7 +32,10 @@ import {
  * answers on a prompt this module raises in its place: the same action,
  * resources and details. "Always allow" records the decision for this session's
  * later reviews, never a rule allowing the real resources. With auto review off
- * the module leaves every request to OpenCode.
+ * the module leaves every request to OpenCode. Under T3 Code only a thread in
+ * T3's Auto mode is reviewed: T3 writes the same ask rules for Auto and
+ * Supervised, so this module is what Auto means for OpenCode there, and the
+ * other modes stay T3's own prompts (t3.ts).
  */
 
 export interface AutoReviewOptions {
@@ -46,12 +50,16 @@ export interface AutoReviewOptions {
   /** Effect-backed generation, since OpenCode's Promise adapter ignores request cancellation. */
   readonly generate?: (input: { prompt: string; model: ModelRef }, signal: AbortSignal) => Promise<{ text: string }>
   readonly context?: (sessionID: string, signal: AbortSignal) => Promise<readonly unknown[]>
+  /** How T3's thread mode is read; tests replace T3's state database. */
+  readonly t3Mode?: (sessionID: string) => T3ThreadMode | Promise<T3ThreadMode>
 }
 
 /** The key in the details of the prompt this module raises, which marks it as its own. */
 const STAND_IN = "opencode-guard.stand-in"
 /** The card's review line: the feature's own name, then the review's reason in the chat's language. */
 const REVIEW = "Auto review: "
+/** T3 Code names the MCP server it adds for a thread `t3-code-<thread>`. */
+const T3_MCP_PREFIX = "t3-code-"
 /** True for the error a denied permission check rejects with: its message is for the agent. */
 function isToolError(error: unknown): error is Error {
   return typeof error === "object" && error !== null && (error as { _tag?: unknown })._tag === "Tool.Error"
@@ -127,24 +135,49 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
   }
 
   /**
-   * T3 Code's approval card draws only the request's resources and never its
-   * message, and an OpenCode request has no reason field to carry the message
-   * instead. That host adds one MCP server per thread, `t3-code-<thread>`, so
-   * its card is known by it; everywhere else the message stays on its own and
-   * the resources stay exactly the targets. The answer is kept per session:
-   * the server exists from the turn that asks.
+   * Whether the host is T3 Code. It adds one MCP server per thread,
+   * `t3-code-<thread>`, and its approval card draws only the request's
+   * resources and never its message: that server names the host, and t3.ts
+   * reads the thread's permission mode behind it. Everywhere else the message
+   * stays on its own and the resources stay exactly the targets. The answer is
+   * kept per session once the list has been read; a failed list is not kept,
+   * so it cannot pin a session to the wrong host.
    */
-  const detailHosts = new Map<string, boolean>()
-  async function showsMessageInResources(sessionID: string): Promise<boolean> {
-    const known = detailHosts.get(sessionID)
+  const t3Hosts = new Map<string, boolean>()
+  async function isT3(sessionID: string): Promise<boolean> {
+    const known = t3Hosts.get(sessionID)
     if (known !== undefined) return known
-    let found = false
     try {
       const listed = await ctx.mcp?.list({ location: { directory: workspace } })
-      found = listed?.data.some((server) => server.name.startsWith("t3-code-")) ?? false
-    } catch { /* Unknown host: leave the card as OpenCode draws it. */ }
-    detailHosts.set(sessionID, found)
-    return found
+      const found = listed?.data.some((server) => server.name.startsWith(T3_MCP_PREFIX)) ?? false
+      t3Hosts.set(sessionID, found)
+      return found
+    } catch {
+      // Unknown host: leave the card as OpenCode draws it.
+      return false
+    }
+  }
+
+  /** Sessions already logged as having no readable T3 mode: one line per session. */
+  const modeUnknown = new Set<string>()
+
+  /**
+   * Under T3 Code, auto review stands in for the host's Auto mode only: T3
+   * writes the same ask rules for Auto and for Supervised, so Auto is what
+   * this module provides for OpenCode there. Any other mode leaves the request
+   * to T3's own prompt, and so does a mode that cannot be read, which is
+   * logged once per session. The mode is read on every request, so a switch
+   * applies to the next one; outside T3 nothing changes.
+   */
+  async function leavesToT3(sessionID: string): Promise<boolean> {
+    if (!(await isT3(sessionID))) return false
+    const read = options.t3Mode ? await options.t3Mode(sessionID) : await t3ThreadMode(sessionID)
+    if ("mode" in read) return read.mode !== "auto"
+    if (!modeUnknown.has(sessionID)) {
+      modeUnknown.add(sessionID)
+      logReview({ schemaVersion: 2, type: "skip", time: new Date().toISOString(), sessionID, cwd: workspace, reason: read.unknown })
+    }
+    return true
   }
 
   /** How the review ended; a failure or a timeout is an outcome too, never an error. */
@@ -237,6 +270,8 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     // Off, OpenCode asks as it would; on but unusable, the user answers on this module's prompt unreviewed.
     const config = autoReview()
     if (config === undefined) return
+    // Under T3, only its Auto mode is ours to review; every other mode is T3's own question.
+    if (await leavesToT3(event.sessionID)) return
     let outcome: Outcome | undefined
     const reviewID = randomUUID()
     const started = Date.now()
@@ -280,7 +315,7 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
     // T3 Code's card draws the action itself when the request has no resources,
     // so the action takes the resources' place there; the real targets stay in
     // the receipt either way.
-    const shown = (await showsMessageInResources(event.sessionID)) && message
+    const shown = (await isT3(event.sessionID)) && message
       ? [...(event.resources.length === 0 ? [event.action] : event.resources), message]
       : [...event.resources]
     const prompt: StandIn = {
