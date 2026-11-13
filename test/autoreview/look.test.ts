@@ -11,7 +11,7 @@ describe("parseLookups", () => {
       { kind: "list", path: "~/x" },
       { kind: "read", path: "b", offset: 10 },
     ])
-    expect(parseLookups("<block>no</block>")).toEqual([])
+    expect(parseLookups("<decision>allow</decision>")).toEqual([])
   })
 
   test("takes an empty result line, as a model writes after seeing a round of results, as a request; one with content is not", () => {

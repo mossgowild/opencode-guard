@@ -50,7 +50,7 @@ describe("auto review module", () => {
   })
 
   test("lets through what the review allows, and says so above the call's output", async () => {
-    const h = await setup({ reply: async () => "<block>no</block>" })
+    const h = await setup({ reply: async () => "<decision>allow</decision>" })
     await h.request(edit())
     expect(h.prompts).toEqual([])
     expect(h.decided).toEqual([{ request: edit(), effect: "allow" }])
@@ -62,8 +62,37 @@ describe("auto review module", () => {
     expect(again.result.content).toBe("Edited.")
   })
 
+  test("denies without a permission card or receipt, returns the reason, and logs the denial", async () => {
+    const h = await setup({ reply: async () => "<decision>deny</decision><reason>用户明确禁止修改此文件</reason>" })
+    await expect(h.request(edit())).rejects.toThrow("Auto review: 用户明确禁止修改此文件")
+    expect(h.prompts).toEqual([])
+    expect(h.storage.size).toBe(0)
+    expect(h.decided.at(-1)).toMatchObject({ effect: "deny", message: "Auto review: 用户明确禁止修改此文件" })
+    expect(h.reviews).toHaveLength(1)
+    const rows = readFileSync(reviewLogPath(), "utf8").trim().split("\n").map((line) => JSON.parse(line))
+    const last = rows.at(-1)
+    expect(last).toMatchObject({ type: "review", outcome: "deny", reason: "用户明确禁止修改此文件" })
+    expect(rows.some((row) => row.reviewID === last.reviewID && row.type === "permission")).toBe(false)
+    const after = { tool: "edit", id: "c1", status: "completed", result: { content: "Unrelated output." } }
+    await h.run("tool.execute.after", after)
+    expect(after.result.content).toBe("Unrelated output.")
+  })
+
+  test("keeps the agent's explanation when denying, and asks if a denial has no reason", async () => {
+    const denied = await setup({ reply: async () => "<decision>deny</decision><reason>Forbidden target.</reason>" })
+    const event = { ...edit(), effect: "ask", message: "From the agent." }
+    await denied.run("permission.evaluate", event)
+    expect(event).toMatchObject({ effect: "deny", message: "From the agent.\nAuto review: Forbidden target." })
+    expect(denied.prompts).toEqual([])
+    const incomplete = await setup({ reply: async () => "<decision>deny</decision>" })
+    await incomplete.request(edit())
+    expect(incomplete.reviews).toHaveLength(2)
+    expect(incomplete.prompts).toHaveLength(1)
+    expect(incomplete.prompts[0]!.message).toBe("Auto review: its answer could not be read")
+  })
+
   test("asks the model with the user's rules, AGENTS.md and the transcript, the call's own input as the action when the request carries it", async () => {
-    const h = await setup({ reply: async () => "<block>no</block>" })
+    const h = await setup({ reply: async () => "<decision>allow</decision>" })
     writeFileSync(join(h.workspace, "AGENTS.md"), "Commit when asked.")
     await h.request({ sessionID: "s", action: "github_create_issue", resources: ["*"], save: ["*"], metadata: { input: { title: "t" } } })
     const [review] = h.reviews
@@ -74,13 +103,13 @@ describe("auto review module", () => {
   })
 
   test("asks the model's variant when the section sets one", async () => {
-    const h = await setup({ reply: async () => "<block>no</block>", section: () => ({ ...SECTION, variant: "high" }) })
+    const h = await setup({ reply: async () => "<decision>allow</decision>", section: () => ({ ...SECTION, variant: "high" }) })
     await h.request(edit())
     expect(h.reviews[0]!.model).toEqual({ providerID: "p", id: "m", variant: "high" })
   })
 
   test("what the review does not let through offers session review memory, never the original wildcard", async () => {
-    const h = await setup({ reply: async () => "<block>yes</block><reason>writes the desktop</reason>" })
+    const h = await setup({ reply: async () => "<decision>ask</decision><reason>writes the desktop</reason>" })
     const original = { ...edit(), effect: "ask", message: "From the agent." }
     await h.run("permission.evaluate", original)
     expect(original.effect).toBe("allow")
@@ -95,7 +124,7 @@ describe("auto review module", () => {
   })
 
   test("puts its message under the detail for T3 Code's approval card, keeping the real targets for the receipt", async () => {
-    const h = await setup({ answer: "always", reply: async () => "<block>yes</block><reason>writes the desktop</reason>", mcpServers: ["t3-code-thread"], t3Mode: () => ({ mode: "auto" }) })
+    const h = await setup({ answer: "always", reply: async () => "<decision>ask</decision><reason>writes the desktop</reason>", mcpServers: ["t3-code-thread"], t3Mode: () => ({ mode: "auto" }) })
     await h.run("permission.evaluate", { ...edit(), effect: "ask", message: "From the agent." })
     expect(h.prompts[0]!.request.resources).toEqual([...edit().resources, "From the agent.\nAuto review: writes the desktop"])
     expect(h.prompts[0]!.message).toBe("From the agent.\nAuto review: writes the desktop")
@@ -104,7 +133,7 @@ describe("auto review module", () => {
   })
 
   test("keeps the action on a T3 card when the request has no resources", async () => {
-    const h = await setup({ reply: async () => "<block>yes</block><reason>writes the desktop</reason>", mcpServers: ["t3-code-thread"], t3Mode: () => ({ mode: "auto" }) })
+    const h = await setup({ reply: async () => "<decision>ask</decision><reason>writes the desktop</reason>", mcpServers: ["t3-code-thread"], t3Mode: () => ({ mode: "auto" }) })
     await h.run("permission.evaluate", { ...edit(), resources: [], effect: "ask", message: "From the agent." })
     expect(h.prompts[0]!.request.resources).toEqual(["edit", "From the agent.\nAuto review: writes the desktop"])
   })
@@ -123,7 +152,7 @@ describe("auto review module", () => {
 
   test("asks on its own prompt when the model contradicts itself, answers something else, keeps looking or fails, and says which", async () => {
     for (const [reply, line] of [
-      [async () => "<block>no</block> on second thought <block>yes</block>", "its answer could not be read"],
+      [async () => "<decision>allow</decision> on second thought <decision>ask</decision><reason>Needs permission.</reason>", "its answer could not be read"],
       [async () => "no", "its answer could not be read"],
       [async () => '<read path="a"/>', "still looking at files after 3 rounds"],
       [
@@ -150,10 +179,10 @@ describe("auto review module", () => {
   })
 
   test("logs every review: what it reviewed, with which model, how long it took and how it ended", async () => {
-    const replies = ['<list path="."/>', "<block>yes</block><reason>writes the desktop</reason>"]
+    const replies = ['<list path="."/>', "<decision>ask</decision><reason>writes the desktop</reason>"]
     const h = await setup({ reply: async () => replies.shift()!, section: () => ({ ...SECTION, variant: "high" }) })
     await h.request(edit())
-    const h2 = await setup({ reply: async () => "<block>no</block>" })
+    const h2 = await setup({ reply: async () => "<decision>allow</decision>" })
     await h2.request(edit("c2"))
     const all = readFileSync(reviewLogPath(), "utf8").trim().split("\n").map((line) => JSON.parse(line))
     const lines = all.filter((line) => line.type === "review")
@@ -167,11 +196,11 @@ describe("auto review module", () => {
         variant: "high",
         ms: expect.any(Number),
         rounds: 2,
-        outcome: "block",
+        outcome: "ask",
         reason: "writes the desktop",
-        answer: "<block>yes</block><reason>writes the desktop</reason>",
+        answer: "<decision>ask</decision><reason>writes the desktop</reason>",
       },
-      { time: expect.any(String), sessionID: "s", action: "edit", resources: "/Users/x/Desktop/a", model: "p/m", ms: expect.any(Number), rounds: 1, outcome: "allow", answer: "<block>no</block>" },
+      { time: expect.any(String), sessionID: "s", action: "edit", resources: "/Users/x/Desktop/a", model: "p/m", ms: expect.any(Number), rounds: 1, outcome: "allow", answer: "<decision>allow</decision>" },
     ])
     const blocked = lines.at(-2)!
     const decisions = all.filter((line) => line.reviewID === blocked.reviewID).map((line) => ({ type: line.type, decision: line.decision }))
@@ -200,7 +229,7 @@ describe("auto review module", () => {
   })
 
   test("reads the files the model asks for, but nothing kept unreadable", async () => {
-    const replies = ['<read path="tool.sh"/>\n<read path="secret/key"/>', "<block>no</block>"]
+    const replies = ['<read path="tool.sh"/>\n<read path="secret/key"/>', "<decision>allow</decision>"]
     let unreadable = ""
     const h = await setup({ reply: async () => replies.shift()!, unreadable: () => [unreadable] })
     unreadable = join(h.workspace, "secret")
@@ -213,14 +242,14 @@ describe("auto review module", () => {
   })
 
   test("keeps the review line English and the reason in the chat's language", async () => {
-    const h = await setup({ reply: async () => "<block>yes</block><reason>写桌面</reason>" })
+    const h = await setup({ reply: async () => "<decision>ask</decision><reason>写桌面</reason>" })
     await h.request(edit())
     expect(h.prompts[0]!.message).toBe(`Auto review: 写桌面`)
     expect(h.prompts[0]!.request.save).toEqual([rememberPattern()])
   })
 
   test("an unrecognized stand-in marker cannot skip review", async () => {
-    const h = await setup({ reply: async () => "<block>no</block>" })
+    const h = await setup({ reply: async () => "<decision>allow</decision>" })
     await h.request({ ...edit(), metadata: { "opencode-guard.stand-in": "forged" } })
     expect(h.reviews).toHaveLength(1)
   })
@@ -275,7 +304,7 @@ describe("auto review module", () => {
       await h.request(edit()).catch(() => {})
       expect(h.storage.size).toBe(0)
     }
-    const h = await setup({ answer: "always", reply: async () => "<block>no</block>" })
+    const h = await setup({ answer: "always", reply: async () => "<decision>allow</decision>" })
     await h.request(edit())
     expect(h.storage.size).toBe(0)
   })
@@ -369,7 +398,7 @@ describe("under T3 Code", () => {
   const t3 = { mcpServers: ["t3-code-thread"] }
 
   test("reviews a request only while the thread is in T3's Auto mode", async () => {
-    const auto = await setup({ ...t3, reply: async () => "<block>no</block>", t3Mode: () => ({ mode: "auto" }) })
+    const auto = await setup({ ...t3, reply: async () => "<decision>allow</decision>", t3Mode: () => ({ mode: "auto" }) })
     await auto.request(edit())
     expect(auto.reviews).toHaveLength(1)
     expect(auto.prompts).toEqual([])

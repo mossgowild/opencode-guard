@@ -130,7 +130,7 @@ export function harness(options: { reply?: () => Promise<string>; answer?: Answe
     generate: {
       text: async ({ prompt, model }: { prompt: string; model: unknown }) => {
         reviews.push({ prompt, model })
-        return { text: await (options.reply ?? (async () => "<block>yes</block>"))() }
+        return { text: await (options.reply ?? (async () => "<decision>ask</decision><reason>Needs permission.</reason>"))() }
       },
     },
     tool: {

@@ -13,8 +13,8 @@ import { setupSandbox } from "./sandbox/index.ts"
  * Two modules that know nothing of each other, each with its own section of
  * the plugin's config. The sandbox runs shell commands confined and asks
  * before one leaves it (src/sandbox). Auto review takes over every request that
- * would prompt, its own included: a model reviews it, and what the model does
- * not let through the user answers on a prompt whose "always allow" remembers
+ * would prompt, its own included: a model allows, denies or asks the user on
+ * a prompt whose "always allow" remembers
  * the decision for this session's later reviews
  * (src/autoreview). Here they are wired together: the sandbox's hooks first, so
  * its request carries the agent's explanation by the time auto review sees it,

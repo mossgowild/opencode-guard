@@ -28,8 +28,8 @@ import {
 /**
  * The auto review module: with auto review on, takes over every permission request
  * that would prompt, whoever raised it. A model reviews it first under the
- * user's rules (see review.ts) and may let it through; anything else the user
- * answers on a prompt this module raises in its place: the same action,
+ * user's rules and baseline security rules (see review.ts), allowing or
+ * denying it directly, or asking on a prompt this module raises: the same action,
  * resources and details. "Always allow" records the decision for this session's
  * later reviews, never a rule allowing the real resources. With auto review off
  * the module leaves every request to OpenCode. Under T3 Code only a thread in
@@ -291,14 +291,15 @@ export async function setupAutoReview(ctx: Plugin.Context, options: AutoReviewOp
         calls: done.calls,
         lookups: done.lookups,
         repairs: done.repairs,
-        outcome: outcome.kind === "verdict" ? (outcome.verdict.allow ? "allow" : "block") : outcome.kind,
+        outcome: outcome.kind === "verdict" ? outcome.verdict.decision : outcome.kind,
         ...(outcome.kind === "verdict" && outcome.verdict.reason && { reason: outcome.verdict.reason }),
         ...(outcome.kind === "error" && { error: outcome.error }),
         ...(done.answer !== undefined && { answer: truncate(done.answer, 500) }),
       })
-      if (outcome.kind === "verdict" && outcome.verdict.allow) {
-        event.effect = "allow"
-        if (event.source) approved.add(event.source.id)
+      if (outcome.kind === "verdict" && outcome.verdict.decision !== "ask") {
+        event.effect = outcome.verdict.decision
+        if (outcome.verdict.decision === "deny") event.message = [event.message, `${REVIEW}${why(outcome)}`].filter(Boolean).join("\n")
+        else if (event.source) approved.add(event.source.id)
         return
       }
     } else {

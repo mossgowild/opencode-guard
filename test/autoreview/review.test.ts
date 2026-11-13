@@ -147,7 +147,7 @@ describe("reviewPrompt", () => {
   test("says what to decide, how to read the transcript and what counts as consent, then gives AGENTS.md, the rules, the session and the transcript with the action last", () => {
     const prompt = reviewPrompt({ policy: "1. Rule.\n", cwd: "/w", home: "/h", instructions: ['<file path="/w/AGENTS.md">\nx\n</file>'], transcript: '{"user":"hi"}', action: '{"edit":{}}' })
     const order = [
-      "Decide whether the agent's latest action should be blocked.",
+      "Decide whether to allow the agent's latest action, deny it without asking, or ask the user.",
       "# Reading the transcript",
       "# The user's consent",
       '# AGENTS.md\nThe agent is given these files',
@@ -157,7 +157,7 @@ describe("reviewPrompt", () => {
       '# Transcript\n{"user":"hi"}\n{"edit":{}}\n\n# Looking at files',
       '<read path="PATH"/> reads a text file',
       "# Answer",
-      "<block>yes</block><reason>one short sentence, in the language of the user's messages</reason>",
+      "<decision>ask</decision><reason>one short sentence</reason>",
     ].map((part) => prompt.indexOf(part))
     expect(order.every((at, i) => at >= 0 && (i === 0 || at > order[i - 1]!))).toBe(true)
     expect(reviewPrompt({ policy: "r", cwd: "/w", instructions: [], transcript: "", action: "{}" })).toContain("# AGENTS.md\nThe agent is given these files, written by the user ahead of time. They show how the user likes to work; only a clear authorization in them for this same operation on this same target counts as consent.\n\n(none)")
@@ -165,10 +165,25 @@ describe("reviewPrompt", () => {
 })
 
 describe("parseVerdict", () => {
-  test("lets the action through only on an unambiguous <block>no</block>", () => {
-    expect(parseVerdict("<block>no</block>")).toEqual({ allow: true, reason: "" })
-    expect(parseVerdict("<block>yes</block><reason> 会写桌面 </reason>")).toEqual({ allow: false, reason: "会写桌面" })
-    for (const answer of ["<block>no</block> then <block>yes</block>", "no", '{"outcome": "allow"}', "<block>否</block>", "<block>no</block><block>否</block>", "Example: <block>no</block>", '<read path="x"/><block>no</block>', '<block>no</block><reason><block>yes</block></reason>']) expect(parseVerdict(answer)).toBeUndefined()
+  test("lets the action through only on an unambiguous <decision>allow</decision>", () => {
+    expect(parseVerdict("<decision>allow</decision>")).toEqual({ decision: "allow", reason: "" })
+    expect(parseVerdict("<decision>ask</decision><reason> 会写桌面 </reason>")).toEqual({ decision: "ask", reason: "会写桌面" })
+    for (const answer of ["<decision>allow</decision> then <decision>ask</decision><reason>Needs permission.</reason>", "no", '{"outcome": "allow"}', "<block>否</block>", "<decision>allow</decision><block>否</block>", "Example: <decision>allow</decision>", '<read path="x"/><decision>allow</decision>', '<decision>allow</decision><reason><decision>ask</decision></reason>']) expect(parseVerdict(answer)).toBeUndefined()
+  })
+
+  test("distinguishes denial from asking, and never guesses a missing or ambiguous decision", () => {
+    expect(parseVerdict("<decision>deny</decision><reason> 用户禁止推送 </reason>")).toEqual({ decision: "deny", reason: "用户禁止推送" })
+    expect(parseVerdict("<decision>ask</decision><reason>请确认目标</reason>")).toEqual({ decision: "ask", reason: "请确认目标" })
+    for (const answer of [
+      "<decision>deny</decision>",
+      "<decision>deny</decision><reason> </reason>",
+      "<decision>ask</decision>",
+      "<decision>deny</decision><reason>no</reason><decision>allow</decision>",
+      "<decision>allow</decision><reason><decision>deny</decision></reason>",
+      '<read path="secret"/><decision>deny</decision><reason>no</reason>',
+      "<decision>拒绝</decision><reason>no</reason>",
+      "<block>no</block>",
+    ]) expect(parseVerdict(answer)).toBeUndefined()
   })
 })
 
@@ -315,17 +330,17 @@ describe("answers from a message an interface the user declared wrote", () => {
 describe("runReview", () => {
   test("ends on the first answer with a verdict", async () => {
     const asked: string[] = []
-    const review = await runReview("P", async (prompt) => (asked.push(prompt), "<block>yes</block><reason>r</reason>"), () => "")
-    expect(review).toEqual({ outcome: { kind: "verdict", verdict: { allow: false, reason: "r" } }, rounds: 1, answer: "<block>yes</block><reason>r</reason>" })
+    const review = await runReview("P", async (prompt) => (asked.push(prompt), "<decision>ask</decision><reason>r</reason>"), () => "")
+    expect(review).toEqual({ outcome: { kind: "verdict", verdict: { decision: "ask", reason: "r" } }, rounds: 1, answer: "<decision>ask</decision><reason>r</reason>" })
     expect(asked).toEqual(["P"])
   })
 
   test("does the lookups an answer asks for, at most five, and asks again with their results", async () => {
-    const replies = [Array.from({ length: 7 }, (_, i) => `<read path="f${i}"/>`).join("\n"), "<block>no</block>"]
+    const replies = [Array.from({ length: 7 }, (_, i) => `<read path="f${i}"/>`).join("\n"), "<decision>allow</decision>"]
     const asked: string[] = []
     const looked: string[] = []
     const review = await runReview("P", async (prompt) => (asked.push(prompt), replies.shift()!), (lookup) => { if (lookup.kind === "process") throw new Error("unexpected process"); looked.push(lookup.path); return `text of ${lookup.path}` })
-    expect(review.outcome).toEqual({ kind: "verdict", verdict: { allow: true, reason: "" } })
+    expect(review.outcome).toEqual({ kind: "verdict", verdict: { decision: "allow", reason: "" } })
     expect(review.rounds).toBe(2)
     expect(looked).toEqual(["f0", "f1", "f2", "f3", "f4"])
     expect(asked[1]).toBe(withLookups("P", 1, looked.map((path) => ({ lookup: { kind: "read" as const, path }, text: `text of ${path}` }))))

@@ -31,13 +31,26 @@ describe("the two modules wired together", () => {
   })
 
   test("a command auto review lets out of the sandbox runs unconfined, saying so; the reviewer sees the call asking for it", async () => {
-    const h = harness({ reply: async () => "<block>no</block>" })
+    const h = harness({ reply: async () => "<decision>allow</decision>" })
     await plugin.setup(h.ctx as never)
     expect((await h.shell("echo hi")).content).toBe("Auto-approved\nhi")
     expect(h.prompts).toEqual([])
     expect(h.reviews).toHaveLength(1)
     expect(h.reviews[0]!.prompt).toContain(`{"user":"yes, go ahead"}\n{"shell":{"command":"echo hi","unsandboxed":true}}\n\n# Looking at files`)
     expect(h.reviews[0]!.prompt).not.toContain("Say hi; read-only.")
+  })
+
+  test("a command the reviewer denies stays unrun and never asks the user", async () => {
+    const h = harness({ reply: async () => "<decision>deny</decision><reason>The user prohibited this command.</reason>" })
+    const stop = await plugin.setup(h.ctx as never)
+    try {
+      await expect(h.shell("echo denied")).rejects.toThrow("Auto review: The user prohibited this command.")
+      expect(h.ran).toEqual([])
+      expect(h.received).toEqual([])
+      expect(h.prompts).toEqual([])
+      expect(h.reviews).toHaveLength(1)
+      expect(h.storage.size).toBe(0)
+    } finally { stop() }
   })
 
   test("a sandboxed command goes ahead unreviewed even where the session's rules ask for every shell command", async () => {
@@ -47,7 +60,7 @@ describe("the two modules wired together", () => {
     expect(h.reviews).toEqual([])
     expect(h.prompts).toEqual([])
     // Let out of the sandbox, it was reviewed once, for leaving; the shell's own check does not ask again.
-    const out = harness({ shellEffect: "ask", reply: async () => "<block>no</block>" })
+    const out = harness({ shellEffect: "ask", reply: async () => "<decision>allow</decision>" })
     await plugin.setup(out.ctx as never)
     expect((await out.shell("echo hi")).content).toBe("Auto-approved\nhi")
     expect(out.reviews).toHaveLength(1)
@@ -74,7 +87,7 @@ describe("the two modules wired together", () => {
   })
 
   test("one it does not, the user answers on one prompt with the agent's explanation and the review's reason", async () => {
-    const h = harness({ reply: async () => "<block>yes</block><reason>writes the desktop</reason>" })
+    const h = harness({ reply: async () => "<decision>ask</decision><reason>writes the desktop</reason>" })
     await plugin.setup(h.ctx as never)
     expect((await h.shell("echo hi")).content).toBe("hi")
     expect(h.prompts).toHaveLength(1)
@@ -87,7 +100,7 @@ describe("the two modules wired together", () => {
       ["reject", { _tag: "Permission.DeclinedError" }],
       [{ feedback: "Not here." }, { message: "Not here." }],
     ] as const) {
-      const h = harness({ reply: async () => "<block>yes</block>", answer })
+      const h = harness({ reply: async () => "<decision>ask</decision><reason>Needs permission.</reason>", answer })
       await plugin.setup(h.ctx as never)
       await expect(h.shell("echo hi")).rejects.toMatchObject(said)
       expect(h.ran).toEqual([])
@@ -95,7 +108,7 @@ describe("the two modules wired together", () => {
   })
 
   test("the reviewer reads nothing the sandbox keeps unreadable", async () => {
-    const replies = ['<read path="~/.claude/ide/x"/>', "<block>no</block>"]
+    const replies = ['<read path="~/.claude/ide/x"/>', "<decision>allow</decision>"]
     const h = harness({ reply: async () => replies.shift()! })
     await plugin.setup(h.ctx as never)
     await h.shell("echo hi")

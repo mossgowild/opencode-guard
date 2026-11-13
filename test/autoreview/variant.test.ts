@@ -23,7 +23,7 @@ test("the actual plugin entry asks OpenCode with the configured variant, built r
     event: { subscribe: () => Stream.empty },
     storage: { scan: () => Effect.succeed({ entries: [] }) },
     session: new Proxy({ context: () => Effect.succeed([{ type: "user", text: "read" }]) }, { get: (target, name) => name in target ? target[name as keyof typeof target] : unused }),
-    generate: { text: (input: { model: unknown }) => Effect.sync(() => { asked = input.model }).pipe(Effect.andThen(Effect.succeed({ text: "<block>no</block>" }))) },
+    generate: { text: (input: { model: unknown }) => Effect.sync(() => { asked = input.model }).pipe(Effect.andThen(Effect.succeed({ text: "<decision>allow</decision>" }))) },
   }, { get: (target, name) => name in target ? target[name as keyof typeof target] : unused })
   await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     yield* plugin.effect(host)
